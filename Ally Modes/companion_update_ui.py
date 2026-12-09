@@ -1,12 +1,58 @@
 """UI for explicit, user-approved release installs."""
 import queue
 import threading
+import time
 import tkinter as tk
 import companion_ui as theme
 import companion_update as update
 
 
-def open_updater(parent,root,quit_app):
+class BadgeMonitor:
+    """Check release metadata while the main window is open. Never downloads an asset."""
+    REFRESH_SECONDS = 30 * 60
+    RETRY_SECONDS = 10 * 60
+
+    def __init__(self,paint):
+        self.paint=paint
+        self.channel=None
+        self.next_check=0
+        self.waiting=False
+        self.generation=0
+        self.results=queue.Queue()
+
+    def tick(self,allow_beta,visible):
+        now=time.monotonic()
+        if allow_beta!=self.channel:
+            self.channel=allow_beta
+            self.next_check=now
+            self.generation+=1
+            self.paint(False)
+        try:token,ok,release=self.results.get_nowait()
+        except queue.Empty:pass
+        else:
+            self.waiting=False
+            if token==self.generation:
+                self.next_check=now+(self.REFRESH_SECONDS if ok else self.RETRY_SECONDS)
+                if ok:self.paint(release is not None)
+        if not visible or self.waiting or now<self.next_check:
+            return
+        token=self.generation
+        self.waiting=True
+        def query():
+            try:value=update.check_release(allow_beta)
+            except Exception:self.results.put((token,False,None))
+            else:self.results.put((token,True,value))
+        threading.Thread(target=query,daemon=True).start()
+
+    def record_manual(self,allow_beta,release):
+        if allow_beta!=self.channel:
+            self.channel=allow_beta
+        self.generation+=1
+        self.next_check=time.monotonic()+self.REFRESH_SECONDS
+        self.paint(release is not None)
+
+
+def open_updater(parent,root,quit_app,allow_beta=False,on_check=None):
     dialog=theme.dialog_for(parent,'Ally Companion updates')
     title=theme.label(dialog,'Checking GitHub for updates...',font=(theme.FACE,11,'bold'),wraplength=345)
     title.pack(fill='x',pady=(0,8))
@@ -19,14 +65,20 @@ def open_updater(parent,root,quit_app):
             try:events.put((True,fn()))
             except Exception as ex:events.put((False,str(ex)))
         threading.Thread(target=work,daemon=False).start()
-    run(update.check_release)
+    run(lambda:update.check_release(allow_beta))
     def poll():
         if not dialog.winfo_exists():return
         try:ok,result=events.get_nowait()
         except queue.Empty:dialog.after(100,poll);return
         if not ok:title.configure(text='Could not check for updates:\n'+result);resize();return
-        if result is None:title.configure(text='You have the latest version.');return
-        title.configure(text='Ally Companion '+result['tag']+' is available')
+        if on_check is not None:on_check(allow_beta,result)
+        if result is None:
+            title.configure(text="You're up to date.")
+            channel='stable or beta' if allow_beta else 'stable'
+            theme.label(dialog,'No newer '+channel+' release is available.',muted=True).pack(fill='x',pady=(0,8))
+            resize()
+            return
+        title.configure(text='Ally Companion '+result['tag']+(' beta' if result['prerelease'] else '')+' is available')
         notes=tk.Text(dialog,width=43,height=9,wrap='word',bg=theme.TILE,fg=theme.FG,
                       font=(theme.FACE,9),relief='flat',padx=5,pady=5)
         notes.insert('1.0',result['notes'] or 'No release notes were provided.')

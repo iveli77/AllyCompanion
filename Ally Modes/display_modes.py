@@ -136,7 +136,7 @@ def geometry(live):
 def matches_positions(expected, observed):
  return all(k in observed and observed[k][3:5]==v[3:5] for k,v in expected.items())
 
-def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None):
+def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None,unclone=False):
  active,modes=live
  existing=active_by_key(active)
  active_size={}
@@ -149,7 +149,9 @@ def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None)
  for key in keys:
   if key in existing:
    p=existing[key]
-   if source_key(p) in used:raise RuntimeError('Switch Windows to Extend first. Mirrored displays were left unchanged.')
+   if source_key(p) in used:
+    if unclone:continue
+    raise RuntimeError('Switch Windows to Extend first. Mirrored displays were left unchanged.')
    chosen[key]=p;used.add(source_key(p))
  for key in keys:
   if key in chosen:continue
@@ -206,6 +208,37 @@ def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None)
  activate(paths,new_modes,allow=allow)
  return paths,new_modes
 
+def pair_is_duplicated(paths):
+ return len(paths)==2 and source_key(paths[0])==source_key(paths[1])
+
+def console_pair(active):
+ panel=[k for k,d in active.items() if is_panel(d)]
+ external=[k for k,d in active.items() if not is_panel(d) and not d.get('is_hmd')]
+ return (external[0],panel[0]) if len(active)==2 and len(panel)==len(external)==1 else None
+
+def duplicate_plan(keys,live):
+ active=active_by_key(live[0])
+ if len(keys)!=2 or set(active)!=set(keys):
+  raise RuntimeError('Only the Ally screen and the Console display can be duplicated.')
+ primary=active[keys[0]]
+ available={}
+ for path in query(1)[0]:
+  if path.target.available and source_key(path)==source_key(primary):
+   dev=identify(path)
+   if dev and dev['key'] in keys:available.setdefault(dev['key'],path)
+ if not set(keys)<=available.keys():
+  raise RuntimeError('Windows did not offer a shared display path for this pair.')
+ planned=[]
+ for key in keys:
+  path=Path.from_buffer_copy(bytes(available[key]))
+  path.flags=1
+  path.source.index=path.target.index=0xffffffff
+  path.target.refresh=Ratio(0,0)
+  path.target.scan=0
+  planned.append(path)
+ activate(planned,allow=True)
+ return planned,[]
+
 def tv_plan(desk,recall=None,*,key=None,auto_approved=None):
  available=devices(query(1)[0])
  candidates=wired_candidates(desk,available)
@@ -220,12 +253,12 @@ def tv_plan(desk,recall=None,*,key=None,auto_approved=None):
  keys=[tv['key'],found[0]]
  live=query()
  live_sizes=geometry(live)
- ref=live if set(live_sizes)==set(keys) and live_sizes[keys[0]][3:5]==(0,0) else (recall(keys) if recall else None)
+ ref=live if not pair_is_duplicated(live[0]) and set(live_sizes)==set(keys) and live_sizes[keys[0]][3:5]==(0,0) else (recall(keys) if recall else None)
  if ref is not None and geometry(ref).get(keys[0],())[-2:]!=(0,0):ref=None
  if ref is not None:
-  try:p,m=layout(keys,live,allow=True,primary=tv['key'],reference=ref)
+  try:p,m=layout(keys,live,allow=True,primary=tv['key'],reference=ref,unclone=True)
   except (OSError,RuntimeError):ref=None
- if ref is None:p,m=layout(keys,live,allow=True,primary=tv['key'])
+ if ref is None:p,m=layout(keys,live,allow=True,primary=tv['key'],unclone=True)
  return p,m,keys,tv
 
 def panel_toggle_plan(live,recall=None):
@@ -284,6 +317,19 @@ def menu_left_anchor():
  u.EnumDisplayMonitors(None,None,find,0)
  return next(iter(panel_coords or primary_coords),None)
 
+def menu_client_height(hwnd):
+ u.MonitorFromWindow.argtypes=(w.HWND,U);u.MonitorFromWindow.restype=w.HANDLE
+ u.GetMonitorInfoW.argtypes=(w.HANDLE,c.POINTER(MonitorInfo))
+ u.GetWindowRect.argtypes=(w.HWND,c.POINTER(w.RECT))
+ u.GetClientRect.argtypes=(w.HWND,c.POINTER(w.RECT))
+ info=MonitorInfo();info.size=c.sizeof(info)
+ outer=w.RECT();inner=w.RECT()
+ monitor=u.MonitorFromWindow(hwnd,2)
+ if monitor and u.GetMonitorInfoW(monitor,c.byref(info)) and u.GetWindowRect(hwnd,c.byref(outer)) and u.GetClientRect(hwnd,c.byref(inner)):
+  frame=(outer.bottom-outer.top)-(inner.bottom-inner.top)
+  return max(1,info.work.bottom-info.work.top-max(frame,0)-4)
+ return None
+
 def put_menu_on_panel(hwnd):
  anchor=menu_left_anchor()
  if anchor is None:return False
@@ -310,7 +356,7 @@ def change_mode(name,mode,check=False):
  d=DevMode.from_buffer_copy(bytes(mode))
  d.put(72, d.get(72)&0x007c0000)
  code=u.ChangeDisplaySettingsExW(name,c.byref(d),None,2 if check else 0,None)
- if code:raise OSError(code,'Windows rejected this resolution')
+ if code:raise OSError(code,'Windows rejected this resolution and refresh rate')
 
 def primary_external():
  paths,modes=query()
@@ -325,24 +371,46 @@ def primary_external():
    found.append((key,s.name,dev['name']))
  return found[0] if len(found)==1 else None
 
-PRESETS=((1280,720),(1920,1080),(2560,1440),(3840,2160))
+def timing_targets(mode,live=None):
+ paths,modes=live or query()
+ active=active_by_key(paths)
+ if mode in ('TV','Console'):
+  mirrored=pair_is_duplicated(paths) and console_pair(devices(paths))
+  if mirrored:keys=[mirrored[0]]
+  else:
+   keys=[key for key,p in active.items() if not is_panel(identify(p)) and
+         p.source.index<len(modes) and modes[p.source.index].kind==1 and origin(modes[p.source.index])==[0,0]]
+   if len(keys)!=1:return []
+ elif mode=='Handheld':keys=[key for key,p in active.items() if is_panel(identify(p))]
+ elif mode=='PC':keys=sorted(active,key=lambda key: (not is_panel(identify(active[key])),identify(active[key])['name'].casefold(),key))
+ else:return []
+ result=[];seen=set()
+ for key in keys:
+  p=active[key];h=p.source;s=SourceName();s.head=Header(1,c.sizeof(s),h.adapter,h.id)
+  if u.DisplayConfigGetDeviceInfo(c.byref(s.head)) or not s.name or s.name in seen:continue
+  shared=tuple(sorted(other for other,q in active.items() if source_key(q)==source_key(p)))
+  label='Both displays (Duplicate)' if len(shared)>1 else identify(p)['name']
+  result.append((key,s.name,label,shared));seen.add(s.name)
+ return result
+
+def timing_topology(live):
+ # Track physical displays and clone groups, not source IDs Windows can
+ # reassign during a legitimate mode change.
+ active=active_by_key(live[0])
+ return frozenset(frozenset(k for k,q in active.items() if source_key(q)==source_key(p)) for p in active.values())
+
 def resolution_choices(device):
  current=enum_mode(device,0xffffffff)
- if current is None:raise RuntimeError('Windows could not read the current resolution.')
- entries={}
+ if current is None:raise RuntimeError('Windows could not read the current display timing.')
+ options={}
  for i in range(4096):
   mode=enum_mode(device,i)
   if mode is None:break
   x,y,hz=mode.timing()
-  if (x,y) not in PRESETS or mode.get(168)!=current.get(168) or mode.get(180)&2:continue
-  entries.setdefault((x,y),[]).append(mode)
- options=[]
- current_hz=current.timing()[2]
- for xy,modes in entries.items():
-  if xy==current.timing()[:2]:continue
-  compatible=(m for m in modes if m.timing()[2]==current_hz or 23<=m.timing()[2]<=60)
-  for mode in sorted(compatible,key=lambda m:(m.timing()[2]!=current_hz,abs(m.timing()[2]-60))):
-   try:change_mode(device,mode,True)
-   except OSError:continue
-   options.append(mode);break
- return current,sorted(options,key=lambda m:m.timing()[:2])
+  if min(x,y)<480 or not 23<=hz<=480 or mode.get(168)!=current.get(168) or mode.get(180)&2:continue
+  if mode.timing()==current.timing() or mode.timing() in options:continue
+  try:change_mode(device,mode,True)
+  except OSError:continue
+  options[mode.timing()]=mode
+ xy=current.timing()[:2]
+ return current,[options[t] for t in sorted(options,key=lambda t:(t[:2]!=xy,-t[0]*t[1],-t[2],t[0],t[1]))]

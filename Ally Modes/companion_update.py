@@ -1,4 +1,4 @@
-"""Ally Companion release updater, disabled until pinned to the official repository."""
+"""Explicit opt-in updater for the published Ally Companion beta."""
 import ctypes as c
 import hashlib
 import json
@@ -11,13 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
 # Release builders must pin the exact owner/repo and set the shipped version.
-REPOSITORY = None
-VERSION = '0.9.0'
+REPOSITORY = 'iveli77/AllyCompanion'
+VERSION = '0.9.1'
 ASSET = 'Ally-Companion-Windows-update.zip'
 APP = 'Ally Modes'
 LAUNCHER = 'Ally Companion.exe'
@@ -25,10 +26,10 @@ READY_ENV = 'ALLY_COMPANION_UPDATE_READY'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 MAX_DOWNLOAD = 48 * 1024 * 1024
 MAX_EXPANDED = 96 * 1024 * 1024
-MODULES = {'ally_modes.py','ally_controller.py','audio_modes.py','display_modes.py',
-           'companion_apps.py','companion_auto.py','companion_ghelper.py','companion_startup.py',
+MODULES = {'ally_modes.py','audio_modes.py','display_modes.py',
+           'companion_apps.py','companion_auto.py','companion_startup.py',
            'companion_tray.py','companion_ui.py','companion_update.py','companion_update_ui.py','companion_setup.py'}
-LAUNCHERS = {LAUNCHER,'Ally Modes.exe','Handheld Mode.exe','PC Mode.exe','TV Mode.exe','Console Mode.exe'}
+LAUNCHERS = {LAUNCHER}
 REQUIRED = {LAUNCHER,APP+'/ally_modes.py',APP+'/companion_update.py',APP+'/companion_update_ui.py'}
 MANIFEST = 'release.json'
 
@@ -68,13 +69,14 @@ def fetch(url,hosts,limit):
 
 
 def release_package(data,repo,installed):
-    if data.get('draft') or data.get('prerelease'):raise RuntimeError('This is not a stable release.')
+    if data.get('draft') is not False:raise RuntimeError('This is not a published release.')
     tag=data.get('tag_name')
     if version(tag)<=version(installed):return None
     assets=[x for x in data.get('assets',[]) if x.get('name')==ASSET and x.get('state')=='uploaded']
     if len(assets)!=1:raise RuntimeError('The release does not have exactly one update package.')
     asset=assets[0];url=asset.get('browser_download_url','');digest=asset.get('digest') or ''
-    if not github_url(url,{'github.com'}) or urlsplit(url).path!='/'+repo+'/releases/download/'+tag+'/'+ASSET:
+    parsed=urlsplit(url)
+    if not github_url(url,{'github.com'}) or parsed.query or parsed.fragment or parsed.path!='/'+repo+'/releases/download/'+tag+'/'+ASSET:
         raise RuntimeError('The update package is not from the official release.')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
         raise RuntimeError('GitHub did not provide a verifiable SHA-256 digest.')
@@ -82,13 +84,36 @@ def release_package(data,repo,installed):
     if type(size) is not int or not 0<size<=MAX_DOWNLOAD:
         raise RuntimeError('Invalid update package size.')
     notes=data.get('body') or ''
-    return dict(tag=tag,url=url,digest=digest[7:],size=size,notes=notes[:12000])
+    return dict(tag=tag,url=url,digest=digest[7:],size=size,notes=notes[:12000],prerelease=data.get('prerelease') is True)
 
 
-def check_release():
+def check_release(allow_beta=False):
     if not configured():raise RuntimeError('The official GitHub release is not configured.')
-    url='https://api.github.com/repos/'+REPOSITORY+'/releases/latest'
-    return release_package(json.loads(fetch(url,{'api.github.com'},1024*1024)),REPOSITORY,VERSION)
+    base='https://api.github.com/repos/'+REPOSITORY+'/releases'
+    hosts={'api.github.com'}
+    try:
+        stable=json.loads(fetch(base+'/latest',hosts,1024*1024))
+        if not isinstance(stable,dict) or stable.get('prerelease') is not False:
+            raise RuntimeError('GitHub did not identify a stable release.')
+    except HTTPError as error:
+        if error.code!=404:raise
+        # Normal when the repository has published only prereleases.
+        stable=None
+    candidates=[stable] if stable is not None else []
+    if allow_beta is True:
+        beta=json.loads(fetch(base+'?per_page=30',hosts,4*1024*1024))
+        if not isinstance(beta,list):raise RuntimeError('GitHub did not return a beta release list.')
+        candidates.extend(x for x in beta if isinstance(x,dict) and x.get('prerelease') is True)
+    eligible=[]
+    for release in candidates:
+        if release.get('draft') is not False:continue
+        try:tag_version=version(release.get('tag_name'))
+        except ValueError:continue  # Only use this project's numeric release tags.
+        if tag_version>version(VERSION):
+            eligible.append((tag_version,release.get('prerelease') is False,release))
+    if not eligible:return None
+    _,_,selected=max(eligible,key=lambda item:item[:2])
+    return release_package(selected,REPOSITORY,VERSION)
 
 
 def verify(data,release):
@@ -99,7 +124,7 @@ def verify(data,release):
 def allowed(name):
     parts=PurePosixPath(name).parts
     if not parts or '/'.join(parts)!=name:return False
-    if len(parts)==1:return name in LAUNCHERS or name=='Set Switch controller mode.ps1'
+    if len(parts)==1:return name in LAUNCHERS
     if len(parts)==2 and parts[0]==APP:return parts[1] in MODULES
     return (len(parts)==3 and parts[:2]==(APP,'Icons') and
             bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,95}\.(?:ico|png)',parts[2],re.I)))

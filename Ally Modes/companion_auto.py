@@ -52,6 +52,52 @@ class TvArrivalDetector:
         return observed-prior
 
 
+def desk_connection(known,connected,panel_only,desk_audio_ready):
+    if connected-known:return 'other'
+    if connected==known:return 'PC' if desk_audio_ready else None
+    if not connected and panel_only:return 'Handheld'
+    return None
+
+
+class DeskModeDetector:
+    # Require a physical connection edge, including a saved edge missed while closed.
+    def __init__(self, stable_polls=3):
+        self.stable_polls=stable_polls
+        self.signature=self.settled=self.pending=None
+        self.count=0
+
+    def seed(self, signature, state):
+        self.signature=signature
+        self.settled=state if state in ('PC','Handheld') else None
+        self.pending=None
+        self.count=0
+
+    def observe(self, signature=None, state=None):
+        if signature is not None and signature!=self.signature:
+            self.signature=signature
+            self.settled=None
+            self.pending=None
+            self.count=0
+        if state is None or state==self.settled:
+            self.pending=None
+            self.count=0
+            return None
+        if state=='other':
+            self.settled=self.pending=None
+            self.count=0
+            return None
+        if state!=self.pending:
+            self.pending=state
+            self.count=0
+        self.count+=1
+        if self.count<self.stable_polls:return None
+        previous=self.settled
+        self.settled=state
+        self.pending=None
+        self.count=0
+        return state if previous else None
+
+
 def auto_candidates(devices,approved):
     return [x for x in devices if x['tech']==5 or x['key'] in approved]
 
@@ -79,5 +125,29 @@ if __name__ == '__main__':
     assert all(detector.observe(x) is None for x in (None, ('already connected',), ('already connected',)))
     assert [detector.observe(x) for x in (('late',), ('late',), None, ('late',), ('late',), ('late',))] == [
         None, None, None, None, None, 'late']
+    known={'Desk A','Desk B'}
+    assert desk_connection(known,known,False,True)=='PC'
+    assert desk_connection(known,known,True,False) is None
+    assert desk_connection(known,set(),True,False)=='Handheld'
+    assert desk_connection(known,set(),False,False) is None
+    assert desk_connection(known,{'Desk A'},False,True) is None
+    assert desk_connection(known,known|{'TV'},False,True)=='other'
+    desk=DeskModeDetector()
+    def samples(states,signature='saved desk'):return [desk.observe(signature,s) for s in states]
+    assert samples(['PC']*3)==[None]*3
+    assert samples(['Handheld',None,'Handheld','PC'])==[None]*4
+    assert samples(['Handheld']*4)==[None,None,'Handheld',None]
+    assert samples([None,'PC','PC','PC'])==[None,None,None,'PC']
+    assert samples(['other','Handheld','Handheld','Handheld'])==[None]*4
+    assert samples(['PC']*3,signature='different saved desk')==[None]*3
+    desk=DeskModeDetector()
+    desk.seed('saved desk','PC')
+    assert samples(['Handheld']*3)==[None,None,'Handheld']
+    desk.seed('saved desk','Handheld')
+    assert samples(['Handheld']*3)==[None]*3
+    assert samples(['PC']*3,signature='changed desk')==[None]*3
+    desk.seed('saved desk','Handheld')
+    assert samples(['other','PC','PC','PC'])==[None]*4
+    print('Desk switches: baseline, debounce, audio delay, unrelated displays and profile changes passed.')
     print('TV arrivals: baseline, three-poll debounce, flap/scan failure, reconnection, ambiguity passed.')
 

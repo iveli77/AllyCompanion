@@ -9,6 +9,10 @@ internal static class Launcher {
   bool test=args.Length>0&&args[0]=="--check";
   try {
    string root=AppDomain.CurrentDomain.BaseDirectory;
+   if(args.Length==1&&(args[0]=="--ghelper-setup"||args[0]=="--ghelper-restore")){
+    Installer.RunSettingsGHelperSetup(root,args[0]=="--ghelper-restore");
+    return 0;
+   }
    bool tray=args.Length==1&&args[0]=="--tray";
    bool mode=args.Length==2&&args[0]=="--mode";
    string tail=test?" TestGui":tray?" TrayStartup":"";

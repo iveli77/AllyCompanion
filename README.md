@@ -1,25 +1,40 @@
-# Ally Companion Beta 0.9.0
+# Ally Companion Beta 0.9.1
 
-**Testing notice:** This beta is still in testing on the original ASUS ROG Ally Z1 Extreme (RC71L). Other systems have not been tested. Use at your own risk, or modify the included source to suit your needs.
+Ally Companion is a Windows utility for the ASUS ROG Ally. Switch between handheld, a docked desk, and a TV without setting up displays and audio each time. It pairs well with [G-Helper](https://github.com/seerge/g-helper), which can keep handling power and fans. G-Helper is optional. Ally Companion does not modify Armoury Crate SE settings; running the two together has not been tested.
 
-## Install and set up
+**Beta notice:** Tested on the original ASUS ROG Ally Z1 Extreme (RC71L). Other models, live TV and Duplicate setups, and different dock/KVM combinations still need testing. Use at your own risk or adapt the source for your setup.
 
-1. Install [64-bit Python 3.11 or newer](https://www.python.org/downloads/windows/) with Tcl/Tk. Setup checks for Python; it does not download or install it. The beta installer is unsigned.
-2. Run **Ally Companion Beta Setup.exe**. It installs for the current Windows user, normally to the **Ally Companion Beta** folder under Local AppData. It does not replace an existing private Ally Companion install or alter Windows startup during installation.
-3. Open **Ally Companion Beta** from Start. In **First-time setup**, select the built-in speakers or your preferred handheld audio output. If docked, choose your desk audio output and check **Save current display layout for PC Mode**. This saves the current positions and main display without changing them. If undocked, leave that unchecked and return later via **Settings → First-time setup**.
-4. Optionally connect an external gamepad, click **Refresh controllers**, and select it. This only lets Console Mode check whether it is connected. If it is not detected, choose **Do not require a controller**. The beta does not toggle or remap gamepads or edit emulator profiles. Manage those in your existing controller software.
-5. Test **Handheld**, then your saved **PC Mode**, then **TV Mode** on a separate wired display. Keep the Ally screen on initially. Try **Undo last switch** before enabling any automation, and use the audio dropdown if the screen has no speakers.
+## Install and first-time setup
 
-Handheld uses the internal screen; PC restores your saved desk; TV and Console use a separate wired display. Console can check your selected controller and launch your configured gaming apps. TV and Console do not change the controller state. HDMI and native DisplayPort/USB-C are intended; wireless displays and DisplayLink are not in scope. Live TV, external-display hotplug, and other devices still need beta testing.
+1. Install [64-bit Python 3.11 or newer for Windows](https://www.python.org/downloads/windows/) with Tcl/Tk. The unsigned setup does not install Python for you.
+2. Download the setup EXE from [GitHub Releases](https://github.com/iveli77/AllyCompanion/releases), not GitHub's automatic source ZIP or the update ZIP. The installer installs per user. Close an existing beta, including its tray icon, before upgrading; no uninstall is needed.
+3. Choose the Start Menu and desktop shortcuts you want. If G-Helper is detected, you can optionally map the **Command Center Button** to toggle Ally Companion. Setup offers automatic or manual mapping. Review any prior assignment before replacing it.
+4. In First-time setup, choose the audio playback device for Handheld. When docked, capture your desk layout and audio for PC Mode. Choose an external gamepad if you want Console to check for it.
+5. Try Handheld and PC first, then connect the TV and try **Console Readiness Check**. Keep the Ally screen on while testing, so you can recover if an external display goes blank.
 
-**Settings → Automation** contains startup apps and display auto-switch. Both are off by default. Auto-switch watches only while the panel is visible, does not use your saved PC displays, and asks before remembering a non-HDMI display. The tray and Windows startup are opt-in. If you use G-Helper, you can manually assign the launcher to its Command Center custom action; the beta does not edit G-Helper or Armoury Crate settings.
+## Modes and controls
 
-**Check for updates** remains disabled until the official GitHub release is connected and verified.
+| Mode | What it sets up |
+| --- | --- |
+| Handheld | Built-in display and the saved handheld audio output. |
+| PC | Saved desk display positions, primary display and audio output. |
+| Console | External wired screen for gaming, with the Ally screen available and an optional external gamepad check. |
+| TV | External wired display for media, with the Ally screen available. |
 
-## Remove the beta
+- **Display controls:** Choose a supported resolution and refresh-rate combination. In PC Mode, pick the monitor first. Changes revert after 15 seconds unless you select **Keep**. Use **Save layout for PC Mode** to retain the desk setup you want restored next time.
+- **Local co-op:** In Console Mode, **Duplicate displays** mirrors the same picture on the Ally and external screen. **Extend displays** returns to separate desktops. The optional **Enable Ally gamepad in Console Mode** setting can turn on the built-in gamepad alongside your external one on supported hardware. The game or emulator decides player assignments. Mirroring does not give each player a separate view.
+- **Desktop/KVM switching:** With a saved PC setup, the default-on PC/Handheld auto-switch follows stable changes to the saved displays. A KVM that keeps reporting disconnected screens to Windows may still require a manual switch.
+- **Startup apps:** Optionally launch apps after a successful mode switch. On a manual switch, Ally Companion can offer to close the apps it launched for the previous mode. Apps you opened yourself are left alone.
+- **Undo:** Restore the prior display and audio layout if it remains available. Undo does not close apps or remap controllers.
 
-Quit the beta from the tray. If enabled, turn off **Start with Windows** and save first. Remove the **Ally Companion Beta** Start shortcut and the matching beta installation folder only; back up your setup JSON and desk layout first if you want to retain them. Do not remove your separate private install or Python unless you no longer need them.
+## Update or uninstall
+
+**From 0.9.0:** Close Ally Companion and run the 0.9.1 setup EXE once. Version 0.9.0 does not support in-app updates; setup preserves your beta settings.
+
+**From 0.9.1 onward:** Choose **Update** in the main panel. Enable **Include beta updates** in Settings to see prereleases. The availability badge checks release information while the app is open; nothing downloads or installs until you choose to install. The updater checks the official GitHub asset digest and can roll back a failed update.
+
+To remove the app, use **Windows Settings > Apps > Installed apps > Ally Companion Beta > Uninstall**. Choose whether to keep your settings. Restore any Command Center assignment you made manually in G-Helper separately.
 
 ## Report a problem
 
-Include your Ally model, Windows version, display connection and dock, the mode you tried, and any exact error. Remove personal paths and device serial numbers from logs or screenshots. If a display is lost, disconnect the dock or external screen and use Windows display settings to return to the built-in screen.
+Include your Ally model, Windows version, active mode, display connection or dock, and the exact message if you saw one. Remove personal paths and device serial numbers from logs or screenshots. If a screen stays blank, allow previews to revert; disconnect the external display if needed and return to the built-in screen through Windows.
