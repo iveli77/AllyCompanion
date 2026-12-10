@@ -98,6 +98,28 @@ class DeskModeDetector:
         return state if previous else None
 
 
+DISPLAY_MODES = ('TV', 'Console')
+
+
+def remembered_routes(raw):
+    if not isinstance(raw, dict):
+        raw = {}
+    return {mode: {k: v for k, v in raw.get(mode, {}).items() if isinstance(v, str)}
+            if isinstance(raw.get(mode), dict) else {} for mode in DISPLAY_MODES}
+
+
+def arrival_mode(fallback, routes, key):
+    """Off stays off; a display saved to both uses the selected fallback."""
+    if fallback not in DISPLAY_MODES:
+        return None
+    matches = [mode for mode in DISPLAY_MODES if key in routes[mode]]
+    return matches[0] if len(matches) == 1 else fallback
+
+
+def approved_keys(legacy, routes):
+    return set(legacy).union(*(routes[mode] for mode in DISPLAY_MODES))
+
+
 def auto_candidates(devices,approved):
     return [x for x in devices if x['tech']==5 or x['key'] in approved]
 
@@ -151,3 +173,16 @@ if __name__ == '__main__':
     print('Desk switches: baseline, debounce, audio delay, unrelated displays and profile changes passed.')
     print('TV arrivals: baseline, three-poll debounce, flap/scan failure, reconnection, ambiguity passed.')
 
+
+    routes = remembered_routes({'TV': {'living':'Living Room', 'shared':'Shared'},
+                                'Console': {'desk':'Gaming', 'shared':'Shared'}})
+    assert arrival_mode(None, routes, 'living') is None
+    assert arrival_mode('Console', routes, 'living') == 'TV'
+    assert arrival_mode('TV', routes, 'desk') == 'Console'
+    assert arrival_mode('TV', routes, 'shared') == 'TV'
+    assert arrival_mode('Console', routes, 'shared') == 'Console'
+    assert arrival_mode('TV', routes, 'unknown') == 'TV'
+    assert approved_keys({'older':'Legacy DP'}, routes) == {'living','desk','shared','older'}
+    assert remembered_routes({'TV':[], 'Console':{'invalid':7}})=={'TV':{},'Console':{}}
+    assert arrival_action([dict(key='a',tech=5),dict(key='b',tech=5)],{'a','b'},set())==(None,[])
+    print('Display routing: independent, shared, unknown, disabled, legacy and ambiguous cases passed.')

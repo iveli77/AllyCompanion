@@ -107,6 +107,6 @@ def open_updater(parent,root,quit_app,allow_beta=False,on_check=None):
         go.pack(side='right',padx=(0,6));resize()
     def resize():
         dialog.update_idletasks()
-        dialog.geometry(f'{max(theme.WIDTH-28,dialog.winfo_reqwidth())}x{dialog.winfo_reqheight()}')
+        theme.fit_dialog(dialog)
     theme.open_dialog(dialog);dialog.after(100,poll)
     return dialog

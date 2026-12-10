@@ -317,6 +317,14 @@ def menu_left_anchor():
  u.EnumDisplayMonitors(None,None,find,0)
  return next(iter(panel_coords or primary_coords),None)
 
+def loading_screen_bounds():
+ u.MonitorFromPoint.argtypes=(w.POINT,U);u.MonitorFromPoint.restype=w.HANDLE
+ u.GetMonitorInfoW.argtypes=(w.HANDLE,c.POINTER(MonitorInfo))
+ info=MonitorInfo();info.size=c.sizeof(info)
+ mon=u.MonitorFromPoint(w.POINT(0,0),1)
+ if not mon or not u.GetMonitorInfoW(mon,c.byref(info)):return None
+ return (info.rect.left,info.rect.top,info.rect.right,info.rect.bottom)
+
 def menu_client_height(hwnd):
  u.MonitorFromWindow.argtypes=(w.HWND,U);u.MonitorFromWindow.restype=w.HANDLE
  u.GetMonitorInfoW.argtypes=(w.HANDLE,c.POINTER(MonitorInfo))
@@ -377,6 +385,7 @@ def timing_targets(mode,live=None):
  if mode in ('TV','Console'):
   mirrored=pair_is_duplicated(paths) and console_pair(devices(paths))
   if mirrored:keys=[mirrored[0]]
+  elif mode=='TV':keys=sorted(active,key=lambda key:(is_panel(identify(active[key])),identify(active[key])['name'].casefold(),key))
   else:
    keys=[key for key,p in active.items() if not is_panel(identify(p)) and
          p.source.index<len(modes) and modes[p.source.index].kind==1 and origin(modes[p.source.index])==[0,0]]

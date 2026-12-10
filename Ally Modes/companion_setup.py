@@ -93,11 +93,26 @@ def open_setup(parent,path,profile):
     dock=ttk.Combobox(d,state='readonly',width=43);theme.rounded(dock);dock.pack(fill='x',pady=(2,3))
     pc=tk.BooleanVar(d,False)
     theme.checkbox(d,'Save current display layout for PC Mode',pc).pack(fill='x',pady=(1,4))
-    theme.label(d,'Optional. Connect your desktop displays before saving.',
+    theme.label(d,'PC Mode is designed for a dock with an audio output and one or more external displays. Connect your setup before saving this optional layout.',
                 muted=True,wraplength=345).pack(fill='x',pady=(0,6))
     theme.label(d,'External controller (optional)',font=(theme.FACE,10,'bold')).pack(fill='x')
     gamepad=ttk.Combobox(d,state='readonly',width=43);theme.rounded(gamepad);gamepad.pack(fill='x',pady=(2,5))
     devices=[]; outputs=[]
+    controller_timer=None
+    def schedule_controller(delay,callback):
+        nonlocal controller_timer
+        if controller_timer is not None:d.after_cancel(controller_timer)
+        def run():
+            nonlocal controller_timer
+            controller_timer=None
+            callback()
+        controller_timer=d.after(delay,run)
+    def cancel_controller(event):
+        nonlocal controller_timer
+        if event.widget is d and controller_timer is not None:
+            d.after_cancel(controller_timer)
+            controller_timer=None
+    d.bind('<Destroy>',cancel_controller,add='+')
     status=theme.label(d,'Saving won’t switch modes.',muted=True,wraplength=345)
     def selected(widget,values,default=None):
         index=widget.current()
@@ -113,7 +128,7 @@ def open_setup(parent,path,profile):
         def display_results():
             try:ok,items=results.get_nowait()
             except queue.Empty:
-                d.after(100,display_results)
+                schedule_controller(100,display_results)
                 return
             if previous and all(x['id']!=previous['id'] for x in items):
                 items.insert(0,{**previous,'name':previous['name'].removesuffix(' (not detected)')+' (not detected)'})
@@ -127,7 +142,7 @@ def open_setup(parent,path,profile):
                 status.configure(text='No controllers found. Connect one and refresh, or skip.' if ok
                                  else 'Couldn’t detect controllers. Refresh or skip.')
         threading.Thread(target=scan,daemon=True).start()
-        d.after(100,display_results)
+        schedule_controller(100,display_results)
 
     def refresh_audio():
         previous_hand=selected(hand,outputs,prior.get('handheld_audio'))
@@ -159,7 +174,7 @@ def open_setup(parent,path,profile):
     gamepad['values']=['Do not require a controller']+([devices[1]['name']] if len(devices)>1 else [])
     gamepad.current(len(devices)-1)
     theme.open_dialog(d)
-    d.after(50,load_controllers)
+    schedule_controller(50,load_controllers)
     return d
 
 

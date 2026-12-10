@@ -18,6 +18,8 @@ DESK_CONNECTION=HERE/'Desk connection.json'
 SCREEN_POSITIONS=HERE/'Screen positions.json'
 CREATE_NO_WINDOW=0x08000000
 MODES=('Handheld','PC','Console','TV')
+VR_MODES=MODES
+PROJECTION_MODES=('Console','TV')
 def configuration():
  data=optional_json(SETUP)
  return data if isinstance(data,dict) else {}
@@ -48,6 +50,27 @@ def current_mode():
   desk=json.loads(PROFILE.read_text(encoding='utf-8')) if PROFILE.is_file() else None
   return mode_for_layout(active,roles[1],endpoints,saved,desk)
  except (OSError,ValueError,KeyError,RuntimeError):return None
+
+def panel_snapshot():
+ """Read a single set of live device details off the GUI thread."""
+ live=displays.query()
+ paths,_=live
+ active=displays.devices(paths)
+ try:outputs=audio.inspect()
+ except (OSError,RuntimeError):outputs=None
+ saved=optional_json(APPLIED_MODE)
+ desk=optional_json(PROFILE)
+ mode=mode_for_layout(active,outputs[1][1],outputs[0],saved,desk) if outputs else None
+ timing='Resolution & refresh rate'
+ targets=[]
+ if mode in MODES:
+  try:
+   targets=displays.timing_targets(mode,live)
+   if len(targets)==1:
+    hz=displays.enum_mode(targets[0][1],0xffffffff)
+    if hz:timing=format_timing(hz)+'  ...'
+  except (OSError,RuntimeError):targets=[]
+ return mode,active,displays.pair_is_duplicated(paths),outputs,(bool(targets),timing)
 
 def remember_applied_mode(mode):
  try:
@@ -312,18 +335,22 @@ def undo_switch():
   remember_applied_mode(data['mode'])
   return 'Previous display and audio settings restored. Apps left open.'
 
-def launch_after_mode(mode):
+def launch_after_mode(mode, *, once=None, loading=None):
  try:
   from companion_apps import launch_for
-  warning=launch_for(mode)
+  opts={}
+  if once is not None:opts['once']=once
+  if loading is not None:opts['before_launch']=loading
+  warning=launch_for(mode,**opts)
   if isinstance(warning,str):return warning
   return '; '.join(warning or ())
  except Exception as ex:
   return 'Startup apps could not be opened: '+str(ex)
 
 
-def switch(mode,check=False,*,display_key=None,auto_approved=None,automatic=False,app_answer=None,desk_transition=None):
+def switch(mode,check=False,*,display_key=None,auto_approved=None,automatic=False,app_answer=None,desk_transition=None,console_once=False,loading=None):
  with mode_lock():
+  once=mode_apps.console_once_target(console_once) if console_once and mode=="Console" and not check else None
   if desk_transition is not None and desk_auto_observation()!=(desk_transition,mode):
    raise RuntimeError('The desk connection changed again; nothing applied.')
   def before_apply():
@@ -340,7 +367,9 @@ def switch(mode,check=False,*,display_key=None,auto_approved=None,automatic=Fals
   if not check:
    remember_applied_mode(mode)
    if desk_transition is None:
-    warning=launch_after_mode(mode)
+    if loading is not None and mode=='Console':warning=launch_after_mode(mode,once=once,loading=loading)
+    else:warning=launch_after_mode(mode,once=once) if once is not None else launch_after_mode(mode)
+    if once is not None and not warning:result+="\nOpening "+mode_apps.console_alternate_name(once)+" for this session."
     if warning:result+='\n'+warning
   return result
 def switch_inner(mode,check=False,*,display_key=None,auto_approved=None,before_apply=None):
@@ -432,7 +461,7 @@ def mode_summary(mode,target=None,audio_summary=None,builtin_summary=''):
  raise ValueError('Unknown mode')
 def preview_console_projection(duplicate):
  with mode_lock():
-  if current_mode()!='Console':raise RuntimeError('Switch to Console Mode first.')
+  if current_mode() not in PROJECTION_MODES:raise RuntimeError('Switch to Console or TV Mode first.')
   live=displays.query()
   keys=displays.console_pair(displays.devices(live[0]))
   if not keys:raise RuntimeError('Turn on the Ally screen with one external display active.')
@@ -617,19 +646,60 @@ def ghelper_settings(parent,root):
  status.pack(fill='x')
  return frame
 
-def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=False):
+def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=False, test_display_auto=False):
  try:preferences=optional_json(PREFERENCES) or {}
  except (OSError,ValueError):preferences={}
  if not isinstance(preferences,dict):preferences={}
  if start_hidden and preferences.get('tray') is not True:return
  theme.set_scheme(preferences.get('theme','Dark'))
  win=tk.Tk();win.withdraw();win.title('Ally Companion Beta')
+ theme.set_tooltips_enabled(win,preferences.get('tooltips',True) is not False)
+ settings_host=None
  bg,tile,border,fg,muted,selected=theme.BG,theme.TILE,theme.EDGE,theme.FG,theme.MUTED,theme.RED
  accent=fg
- win.configure(bg=bg);win.resizable(False,False);win.minsize(365,1);win.geometry(f'{theme.WIDTH}x410')
- shell=tk.Frame(win,bg=bg,padx=15,pady=8);shell.pack(fill='both',expand=True)
- footer=tk.Frame(shell,bg=bg);footer.pack(side='bottom',fill='x',pady=(6,0))
- header=tk.Frame(shell,bg=bg);header.pack(fill='x')
+ win.configure(bg=bg);win.resizable(False,False);win.minsize(365,1);win.geometry(f'{theme.WIDTH}x{theme.PANEL_HEIGHT}')
+ panel=tk.Frame(win,bg=bg,padx=15,pady=8);panel.pack(fill='both',expand=True)
+ footer=tk.Frame(panel,bg=bg);footer.pack(side='bottom',fill='x',pady=(6,0))
+ header=tk.Frame(panel,bg=bg);header.pack(fill='x')
+ viewport=tk.Frame(panel,bg=bg);viewport.pack(fill='both',expand=True)
+ body=tk.Canvas(viewport,bg=bg,highlightthickness=0,borderwidth=0,height=1,yscrollincrement=12)
+ body.pack(side='left',fill='both',expand=True)
+ scroll=tk.Scrollbar(viewport,orient='vertical',command=body.yview,width=11,takefocus=False)
+ body.configure(yscrollcommand=scroll.set)
+ shell=tk.Frame(body,bg=bg)
+ body_item=body.create_window(0,0,anchor='nw',window=shell)
+ def scroll_metrics(_=None):
+  body.itemconfigure(body_item,width=max(1,body.winfo_width()))
+  body.configure(scrollregion=(0,0,body.winfo_width(),shell.winfo_reqheight()))
+  overflow=shell.winfo_reqheight()>body.winfo_height()+1
+  if overflow and not scroll.winfo_manager():scroll.pack(side='right',fill='y')
+  elif not overflow and scroll.winfo_manager():
+   scroll.pack_forget()
+   body.yview_moveto(0)
+ body.bind('<Configure>',scroll_metrics)
+ shell.bind('<Configure>',scroll_metrics)
+ def in_body(widget):
+  while widget is not None:
+   if widget is shell:return True
+   widget=getattr(widget,'master',None)
+  return False
+ def wheel_body(event):
+  if settings_host is not None:
+   return settings_host._settings_stack.wheel(event)
+  if scroll.winfo_manager() and (event.widget in (body,scroll) or in_body(event.widget)):
+   body.yview_scroll((-3 if event.delta>0 else 3),'units')
+   return 'break'
+ def focus_body(event):
+  if scroll.winfo_manager() and in_body(event.widget):
+   y=event.widget.winfo_rooty()-body.winfo_rooty()
+   aperture=body.winfo_height()
+   offset=body.canvasy(0)
+   height=shell.winfo_reqheight()
+   if y<0:body.yview_moveto(max(0,(offset+y-4)/height))
+   elif y+event.widget.winfo_height()>aperture:
+    body.yview_moveto((offset+y+event.widget.winfo_height()-aperture+4)/height)
+ win.bind('<MouseWheel>',wheel_body,add='+')
+ win.bind('<FocusIn>',focus_body,add='+')
  def set_title_icon():
   variant='Day' if theme.SCHEME=='Day' else 'Dark'
   try:win.iconbitmap(str(HERE/'Icons'/('Companion Tray '+variant+'.ico')))
@@ -640,10 +710,117 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
  grid=tk.Frame(shell,bg=bg);grid.pack(fill='x',pady=(4,0))
  grid.columnconfigure(0,weight=1,uniform='mode');grid.columnconfigure(1,weight=1,uniform='mode')
  from tkinter import messagebox
- from companion_auto import TvArrivalDetector,DeskModeDetector,arrival_action
+ from companion_auto import (TvArrivalDetector,DeskModeDetector,arrival_action,
+                             DISPLAY_MODES,remembered_routes,arrival_mode,approved_keys)
  from companion_apps import show_settings
  jobs=queue.Queue();probes=queue.Queue();buttons=[];tiles={}
+ vr_events=queue.Queue()
+ vr_session=mode_apps.VRSession(vr_events.put)
+ covers=queue.Queue()
+ active_cover=None
+ def loading_options():
+  v=preferences.get('console_loading')
+  return v if isinstance(v,dict) else {}
+ def close_cover(focus=None):
+  nonlocal active_cover
+  if active_cover is None:return
+  window=active_cover
+  active_cover=None
+  def fade(step):
+   if not window.winfo_exists():return
+   if step==0:
+    window.destroy()
+    if focus:
+     try:
+      f=mode_apps._bind(displays.u,'SetForegroundWindow',wt.BOOL,wt.HWND)
+      f(focus)
+     except OSError:pass
+    return
+   try:window.attributes('-alpha',step/6)
+   except tk.TclError:pass
+   window.after(25,lambda:fade(step-1))
+  fade(6)
+ def queue_loading(app_path,options):
+  ready=threading.Event()
+  bounds=displays.loading_screen_bounds()
+  if bounds is None:return
+  token=object()
+  style=theme.LoadingScreens.for_app(theme.LoadingScreens.options(options),app_path,HERE)
+  covers.put(('show',token,(bounds,style,ready)))
+  if not ready.wait(.8):return
+  def watch():
+   try:targets=mode_apps.loading_window_targets(app_path)
+   except (OSError,ValueError):targets=set()
+   end=time.monotonic()+(18 if targets else 4)
+   stable=0;prior=None
+   while time.monotonic()<end and targets:
+    try:hwnd=mode_apps.ready_launcher_window(targets,bounds)
+    except (OSError,subprocess.SubprocessError,ValueError):hwnd=None
+    stable=stable+1 if hwnd and hwnd==prior else int(bool(hwnd))
+    prior=hwnd
+    if stable>=3:
+     covers.put(('close',token,hwnd));return
+    time.sleep(.4)
+   covers.put(('close',token,None))
+  threading.Thread(target=watch,daemon=True,name='Console loading handoff').start()
+ def service_cover():
+  nonlocal active_cover
+  try:
+   while True:
+    cmd,token,data=covers.get_nowait()
+    if cmd=='show':
+     bounds,(logo,accent,background,background_image),ready=data
+     try:
+      close_cover()
+      active_cover=theme.console_cover(win,bounds,logo,accent=accent,background=background,background_image=background_image)
+      active_cover._launch_token=token
+      active_cover.bind('<Escape>',lambda _:close_cover())
+      active_cover.after(22000,lambda t=token:close_cover() if active_cover is not None and active_cover._launch_token is t else None)
+     except (OSError,tk.TclError,ValueError):pass
+     finally:ready.set()
+    elif active_cover is not None and active_cover._launch_token is token:
+     close_cover(data)
+  except queue.Empty:pass
  busy=probe_pending=False
+ refresh_generation=0
+ refresh_inflight=False
+ refresh_due=False
+ panel_results=queue.Queue()
+ def request_panel_refresh():
+  nonlocal refresh_inflight,refresh_due
+  if refresh_inflight:
+   refresh_due=True
+   return
+  if busy or win.grab_current() or not win.winfo_viewable():return
+  refresh_inflight=True
+  token=refresh_generation
+  original_status=status.get()
+  def work():
+   try:result=panel_snapshot()
+   except Exception:result=None
+   panel_results.put((token,original_status,result))
+  threading.Thread(target=work,daemon=True,name='Panel device status').start()
+
+ def service_panel_refresh():
+  nonlocal refresh_inflight,refresh_due
+  try:token,original_status,result=panel_results.get_nowait()
+  except queue.Empty:return
+  refresh_inflight=False
+  if result and token==refresh_generation and not busy and not win.grab_current() and win.winfo_viewable():
+   observed,active,duplicated,outputs,timing=result
+   if outputs is not None:
+    paint_selection(observed)
+    refresh_audio_dropdown(outputs)
+   refresh_extra_controls(observed,active,duplicated,timing)
+   if status.get()==original_status and outputs is not None:
+    status.set(observed+' Mode active.' if observed else 'Choose a mode to switch.')
+    label.configure(fg=muted)
+   fit_menu()
+  if refresh_due:
+   refresh_due=False
+   request_panel_refresh()
+
+ vr_enabled=mode_apps.vr_enabled()
  tray=tray_menu=None
  detector=TvArrivalDetector()
  desk_detector=DeskModeDetector()
@@ -652,82 +829,111 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
  desk_bootstrap=True
  auto_mode=None
  approved={}
+ routes=remembered_routes(None)
  def load_auto():
   try:
    data=optional_json(AUTO) or {}
    mode=data.get('mode')
    entries=data.get('approved',{})
    if not isinstance(entries,dict):entries={}
-   return mode if mode in ('TV','Console') else None,{k:v for k,v in entries.items() if isinstance(v,str)}
-  except (OSError,ValueError,AttributeError):return None,{}
+   return (mode if mode in DISPLAY_MODES else None,
+           {k:v for k,v in entries.items() if isinstance(v,str)},remembered_routes(data.get('routes')))
+  except (OSError,ValueError,AttributeError):return None,{},remembered_routes(None)
+ def save_auto(mode,legacy,saved):
+  write_json(AUTO,{'mode':mode,'approved':legacy,'routes':saved})
  def edit_auto(parent=win):
-  nonlocal auto_mode,detector,approved
+  nonlocal auto_mode,detector,approved,routes
   dialog=theme.dialog_for(parent,'Display auto-switch')
-  theme.label(dialog,'When a wired display connects',font=(theme.FACE,11,'bold')).pack(fill='x')
+  theme.label(dialog,'Default when a wired display connects',font=(theme.FACE,11,'bold')).pack(fill='x')
   theme.label(dialog,'Runs only while the Ally Companion panel is visible.',muted=True).pack(fill='x',pady=(0,8))
   choice=tk.StringVar(dialog,value=auto_mode or 'Off')
   theme.options(dialog,[('Off','Off'),('TV','TV Mode'),('Console','Console Mode')],choice).pack(fill='x')
-  theme.label(dialog,'HDMI is automatic. Other wired displays ask first. The saved PC setup and connections already present when you enable this are ignored.',
+  theme.label(dialog,'HDMI can switch automatically. Other wired displays ask first. Saved displays can pick a mode; if saved for both, the default above wins. PC setup displays are ignored.',
               muted=True,wraplength=344).pack(fill='x',pady=(8,10))
   restoring=False
-  theme.label(dialog,'Remembered non-HDMI displays',font=(theme.FACE,10,'bold')).pack(fill='x')
+  theme.label(dialog,'Remembered displays',font=(theme.FACE,10,'bold')).pack(fill='x')
   row=tk.Frame(dialog,bg=theme.BG);row.pack(fill='x',pady=(3,8))
   names=tk.Listbox(row,width=28,height=3,exportselection=False,bg=theme.TILE,fg=theme.FG,
                    selectbackground=theme.SELECTION,selectforeground=theme.FG)
   theme.rounded(names)
   names.pack(side='left',fill='x',expand=True)
+  rows=[]
   def repaint_list():
    names.delete(0,'end')
-   for name in approved.values():names.insert('end',name)
-   if not approved:names.insert('end','None')
-  def commit_auto(mode,remembered):
-   nonlocal auto_mode,detector,approved
-   try:write_json(AUTO,{'mode':mode,'approved':remembered})
+   rows[:]=[(mode,key,name) for mode in DISPLAY_MODES for key,name in routes[mode].items()]
+   rows.extend((None,key,name) for key,name in approved.items())
+   for mode,key,name in rows:names.insert('end',f"{(mode+' Mode') if mode else 'Default'}: {name}")
+   if not rows:names.insert('end','None')
+  def commit_auto(mode,remembered,saved):
+   nonlocal auto_mode,detector,approved,routes
+   try:save_auto(mode,remembered,saved)
    except OSError as ex:
     messagebox.showerror('Display auto-switch','Could not save this change: '+str(ex),parent=dialog)
     return False
-   auto_mode=mode if mode in ('TV','Console') else None
-   approved=remembered
+   auto_mode=mode if mode in DISPLAY_MODES else None
+   approved,routes=remembered,saved
    detector=TvArrivalDetector()
    return True
   def forget():
    indices=names.curselection()
-   if approved and indices:
-    updated=dict(approved);updated.pop(list(updated)[indices[0]])
-    if commit_auto(auto_mode or 'Off',updated):repaint_list()
+   if rows and indices:
+    mode,key,_=rows[indices[0]]
+    updated,saved=dict(approved),remembered_routes(routes)
+    (saved[mode] if mode else updated).pop(key)
+    if commit_auto(auto_mode or 'Off',updated,saved):repaint_list()
+  def remember_display(mode):
+   try:choices=displays.wired_candidates(desk_settings())
+   except (OSError,ValueError,RuntimeError) as ex:
+    messagebox.showerror('Display auto-switch','Could not check displays: '+str(ex),parent=dialog)
+    return
+   if not choices:
+    messagebox.showinfo('Display auto-switch','Connect a wired display outside your saved PC setup first.',parent=dialog)
+    return
+   try:key=display_picker(dialog,choices)
+   finally:
+    if dialog.winfo_exists():dialog.grab_set()
+   if key is None:return
+   saved=remembered_routes(routes)
+   saved[mode][key]=next(x['name'] for x in choices if x['key']==key)
+   if commit_auto(auto_mode or 'Off',dict(approved),saved):repaint_list()
   def change_mode(*_):
    nonlocal restoring
    if restoring or choice.get()==(auto_mode or 'Off'):return
-   if not commit_auto(choice.get(),dict(approved)):
+   if not commit_auto(choice.get(),dict(approved),remembered_routes(routes)):
     restoring=True
     try:choice.set(auto_mode or 'Off')
     finally:restoring=False
   repaint_list()
   theme.button(row,'Forget',forget).pack(side='right',padx=(6,0))
+  actions=tk.Frame(dialog,bg=theme.BG);actions.pack(fill='x')
+  for mode in DISPLAY_MODES:
+   theme.button(actions,'Remember for '+mode,lambda mode=mode:remember_display(mode),padx=6).pack(side='left',padx=(0,6))
   choice.trace_add('write',change_mode)
   dialog.protocol('WM_DELETE_WINDOW',dialog.destroy)
   return theme.open_dialog(dialog)
 
  def watch_tv():
-  nonlocal probe_pending,approved
+  nonlocal probe_pending,routes
   try:
    token,devices=probes.get_nowait();probe_pending=False
    if token is detector and not busy and win.winfo_viewable() and not win.grab_current() and auto_mode:
     arrived=detector.arrivals(None if devices is None else (x['key'] for x in devices))
-    key,choices=arrival_action(devices,arrived,approved)
-    if key:setmode(auto_mode,display_key=key,auto_approved=frozenset(approved),automatic=True)
+    trusted=approved_keys(approved,routes)
+    key,choices=arrival_action(devices,arrived,trusted)
+    if key:setmode(arrival_mode(auto_mode,routes,key),display_key=key,auto_approved=frozenset(trusted),automatic=True)
     elif choices:
      selection=display_picker(win,choices,approval=True)
      if selection:
       picked,remember=selection
       if remember:
-       revised={**approved,picked['key']:picked['name']}
-       try:write_json(AUTO,{'mode':auto_mode,'approved':revised})
+       saved=remembered_routes(routes)
+       saved[auto_mode][picked['key']]=picked['name']
+       try:save_auto(auto_mode,approved,saved)
        except OSError as ex:messagebox.showwarning('Ally Companion','Could not remember this display: '+str(ex),parent=win)
-       else:approved=revised
+       else:routes=saved
       setmode(auto_mode,display_key=picked['key'],automatic=True)
   except queue.Empty:pass
-  if auto_mode and win.winfo_viewable() and not busy and not probe_pending and not win.grab_current():
+  if auto_mode and win.winfo_viewable() and not busy and not probe_pending and not win.grab_current() and console_drawer is None:
    token=detector;probe_pending=True
    def probe():
     try:devices=displays.wired_candidates(desk_settings())
@@ -739,7 +945,7 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   nonlocal desk_pending,desk_bootstrap
   enabled=preferences.get('desk_auto',True) is True
   visible=win.winfo_viewable()
-  ready=enabled and not busy and not win.grab_current()
+  ready=enabled and not busy and not win.grab_current() and console_drawer is None
   if visible and not enabled:desk_bootstrap=False
   try:
    token,signature,observed=desk_results.get_nowait()
@@ -773,7 +979,7 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
  def paint_selection(mode):
   for name,frame in tiles.items():
    frame.selected=name==mode;frame.repaint()
- details={'Handheld':'Built-in display and audio','PC':'Desk displays and dock audio','Console':'External display for gaming','TV':'External display for media'}
+ details={'Handheld':'Built-in display and audio','PC':'Desk displays and dock audio','Console':'Gaming on TV','TV':'External display for media'}
  def load_mode_icons():
   return {mode:(mode_icon(win,mode) if theme.SCHEME=='Day' else mode_icon(win,mode+' Menu',24)) or mode_icon(win,mode) for mode in MODES}
  icons=load_mode_icons()
@@ -791,7 +997,11 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    mode_hints[mode].configure(bg=fill)
    if replacements[mode]:buttons[idx].configure(image=replacements[mode])
   icons=replacements
+  if console_arrow is not None:
+   fill,hover=theme.mode_colors('Console')
+   console_arrow.configure(bg=hover,activebackground=fill,highlightbackground=hover)
   for frame in tiles.values():frame.repaint()
+  theme.settings_gear(settings_button,gear_side)
   set_title_icon()
   if tray is not None:
    try:tray.set_icon(tray_icon_path())
@@ -799,40 +1009,49 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   theme.dark_titlebar(win)
   fit_menu()
  status=tk.StringVar(value='Choose a mode to switch.')
- label=tk.Label(shell,textvariable=status,wraplength=380,justify='left',fg=muted,bg=bg,font=('Segoe UI',9),anchor='w')
- def setmode(mode,*,display_key=None,auto_approved=None,audio_key=None,automatic=False,app_answer=None,desk_transition=None,gamepad_enabled=None):
-  nonlocal busy,desk_detector
-  if busy:return
+ label=tk.Label(footer,textvariable=status,wraplength=150,justify='left',fg=muted,bg=bg,font=('Segoe UI',9),anchor='w')
+ def setmode(mode,*,display_key=None,auto_approved=None,audio_key=None,automatic=False,app_answer=None,desk_transition=None,gamepad_enabled=None,console_once=False):
+  nonlocal busy,desk_detector,refresh_generation
+  if busy or (mode in ('VR','VRCheck') and not vr_enabled):return
+  close_console_drawer()
+  refresh_generation+=1
+  opts=loading_options()
+  loading=(lambda app:queue_loading(app,opts)) if mode=='Console' and opts.get('enabled') is True else None
   if desk_transition is None and mode in (*MODES,'Capture','Undo'):
    desk_detector=DeskModeDetector()
   busy=True
   cancel_reflow()
   for button in buttons:button.config(state='disabled')
   status.set({'Capture':'Saving desk layout...','Panel':'Switching the Ally screen...',
-              'Ready':'Checking Console setup...','Audio':'Switching audio output...','Gamepad':'Changing the built-in gamepad...','Undo':'Restoring the previous setup...'}.get(mode,'Applying '+mode+' Mode...'))
+              'Ready':'Checking Console setup...','VR':'Starting VR apps...','VRCheck':'Checking VR setup...','Audio':'Switching audio output...','Gamepad':'Changing the built-in gamepad...','Undo':'Restoring the previous setup...'}.get(mode,'Applying '+mode+' Mode...'))
   label.configure(fg=muted)
   def work():
    try:
     action={'Capture':lambda: 'Desk layout saved: '+', '.join(x['name'] for x in capture()['devices']),
             'Panel':panel_toggle,'Ready':ready_to_play,'Undo':undo_switch,'Audio':lambda:override_audio(audio_key),
-            'Gamepad':lambda:change_builtin_gamepad(gamepad_enabled)}
-    result=action[mode]() if mode in action else switch(mode,display_key=display_key,auto_approved=auto_approved,automatic=automatic,app_answer=app_answer,desk_transition=desk_transition)
+            'Gamepad':lambda:change_builtin_gamepad(gamepad_enabled),
+            'VR':vr_session.prepare,'VRCheck':mode_apps.vr_readiness}
+    result=action[mode]() if mode in action else switch(mode,display_key=display_key,auto_approved=auto_approved,automatic=automatic,app_answer=app_answer,desk_transition=desk_transition,console_once=console_once,loading=loading)
     jobs.put((mode,True,result))
    except (displays.DisplayChoiceRequired,mode_apps.StartupAppsOpen) as ex:
-    jobs.put((mode,False,(ex,display_key,auto_approved,automatic,app_answer)))
+    jobs.put((mode,False,(ex,display_key,auto_approved,automatic,app_answer,console_once)))
    except Exception as ex:jobs.put((mode,False,str(ex)))
   threading.Thread(target=work,daemon=False).start()
  def check():
   nonlocal busy,detector
+  service_cover()
+  service_panel_refresh()
   try:
    mode,ok,msg=jobs.get_nowait()
    busy=False
-   if mode not in ('Ready','Audio','Gamepad'):detector=TvArrivalDetector()
+   if mode=='Console' and (not ok or (isinstance(msg,str) and 'could not be opened' in msg)):
+    close_cover()
+   if mode not in ('Ready','Audio','Gamepad','VR','VRCheck'):detector=TvArrivalDetector()
    pending=None
    if not ok and isinstance(msg,tuple):
-    pending,key,automatic_approved,automatic,app_answer=msg
+    pending,key,automatic_approved,automatic,app_answer,console_once=msg
     msg='Choose an external display.' if isinstance(pending,displays.DisplayChoiceRequired) else 'Startup apps are still open.' 
-   status.set(('Console setup checked.' if ok else 'Could not check setup.') if mode=='Ready' else (msg if ok else 'Not applied: '+msg))
+   status.set(('Console setup checked.' if ok else 'Could not check setup.') if mode=='Ready' else (('VR setup checked.' if ok else 'Could not check VR setup.') if mode=='VRCheck' else (msg if ok else 'Not applied: '+msg)))
    label.configure(fg=accent if ok else theme.WARNING)
    if ok and preferences.get('desk_auto',True) is True and mode==desk_detector.settled:
     remember_desk_connection(desk_detector.signature,mode)
@@ -847,18 +1066,125 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    else:fit_menu()
    if isinstance(pending,displays.DisplayChoiceRequired):
     key=display_picker(win,pending.choices)
-    if key:setmode(mode,display_key=key,auto_approved=automatic_approved,automatic=automatic,app_answer=app_answer)
+    if key:setmode(mode,display_key=key,auto_approved=automatic_approved,automatic=automatic,app_answer=app_answer,console_once=console_once)
     else:status.set('Display selection cancelled.');fit_menu()
    elif isinstance(pending,mode_apps.StartupAppsOpen):
     answer=mode_apps.switch_prompt(win,mode,pending)
-    if answer:setmode(mode,display_key=key,app_answer=answer)
+    if answer:setmode(mode,display_key=key,app_answer=answer,console_once=console_once)
     else:status.set('Mode switch cancelled.');fit_menu()
    elif mode=='Ready':
     if ok:theme.readiness_notice(win,*msg)
     else:theme.notice(win,'Console Readiness Check',msg,False)
+   elif mode=='VRCheck':
+    if ok:theme.readiness_notice(win,*msg,title='VR Readiness Check')
+    else:theme.notice(win,'VR Readiness Check',msg,False)
+   elif mode=='VR':
+    theme.notice(win,'Prepare VR',msg,ok and 'not reported ready' not in msg)
   except queue.Empty:pass
   win.after(100,check)
  mode_hints={}
+ console_arrow=None
+ console_drawer=None
+
+ def close_console_drawer(*,return_focus=False):
+  nonlocal console_drawer
+  if console_drawer is None:return False
+  panel=console_drawer
+  console_drawer=None
+  if win.grab_current() is panel:panel.grab_release()
+  panel.destroy()
+  console_arrow.configure(text='\u25be')
+  if return_focus and console_arrow.winfo_ismapped():console_arrow.focus_set()
+  return True
+
+ def open_console_menu(event=None):
+  nonlocal console_drawer
+  if close_console_drawer(return_focus=True):return 'break'
+  if busy or win.grab_current():return 'break'
+  targets=mode_apps.console_alternate_paths()
+  if not targets:return 'break'
+  pane=tk.Frame(panel,bg=theme.TILE,padx=8,pady=5,highlightthickness=1,highlightbackground=theme.EDGE)
+  console_drawer=pane
+  def place_menu():
+   if console_drawer is not pane:return
+   pane.update_idletasks()
+   if console_drawer is not pane:return
+   width=min(252,panel.winfo_width()-16)
+   height=pane.winfo_reqheight()
+   x=console_arrow.winfo_rootx()+console_arrow.winfo_width()-panel.winfo_rootx()-width
+   top=console_arrow.winfo_rooty()-panel.winfo_rooty()
+   below=top+console_arrow.winfo_height()+3
+   above=top-height-3
+   bottom=panel.winfo_height()-8
+   y=below if below+height<=bottom else above if above>=8 else max(8,bottom-height)
+   pane.place(x=max(8,min(x,panel.winfo_width()-width-8)),y=y,width=width,bordermode='outside')
+   pane.lift()
+  def outside_press(event):
+   x=event.x_root-pane.winfo_rootx()
+   y=event.y_root-pane.winfo_rooty()
+   if not (0<=x<pane.winfo_width() and 0<=y<pane.winfo_height()):
+    close_console_drawer(return_focus=True)
+    return 'break'
+  pane.bind('<ButtonPress-1>',outside_press)
+  pane.bind('<ButtonPress-3>',outside_press)
+  head=tk.Frame(pane,bg=theme.TILE);head.pack(fill='x',pady=(0,3))
+  theme.label(head,'Launch this time',bg=theme.TILE,font=(theme.FACE,10,'bold')).pack(side='left')
+  dismiss=theme.button(head,'Close',lambda:close_console_drawer(return_focus=True),padx=7,pady=2)
+  dismiss.pack(side='right')
+  launcher_rows=tk.Frame(pane,bg=theme.TILE);launcher_rows.pack(fill='x')
+  page_size=3 if panel.winfo_height()>=300 else 2 if panel.winfo_height()>=235 else 1
+  pages=(len(targets)+page_size-1)//page_size
+  nav=None
+  def cycle_focus(event,step):
+   controls=[row for row in launcher_rows.winfo_children() if row.cget('state')=='normal']
+   if nav is not None:controls.extend(b for b in (prior,more) if b.cget('state')=='normal')
+   controls.append(dismiss)
+   current=controls.index(event.widget) if event.widget in controls else (-1 if step>0 else 0)
+   controls[(current+step)%len(controls)].focus_set()
+   return 'break'
+  def bind_navigation(widget):
+   for event,step in (('<Tab>',1),('<Shift-Tab>',-1),('<Down>',1),('<Up>',-1)):
+    widget.bind(event,lambda e,d=step:cycle_focus(e,d))
+  bind_navigation(dismiss)
+  def choose(target):
+   close_console_drawer()
+   setmode('Console',console_once=str(target))
+  def page(index,focus=True):
+   for w in launcher_rows.winfo_children():w.destroy()
+   first=None
+   for target in targets[index*page_size:(index+1)*page_size]:
+    name=mode_apps.console_alternate_name(target)
+    available=target.is_file()
+    play=theme.button(launcher_rows,name[:28]+(' this time' if available else ' (not found)'),
+                      lambda t=target:choose(t),anchor='w',primary=available,padx=12,pady=13,
+                      state='normal' if available else 'disabled',takefocus=available)
+    play.pack(fill='x',pady=(0,4))
+    bind_navigation(play)
+    if available and first is None:first=play
+   if pages>1:
+    prior.configure(state='normal' if index else 'disabled',command=lambda:page(index-1))
+    more.configure(state='normal' if index+1<pages else 'disabled',command=lambda:page(index+1))
+    caption.configure(text=f'{index+1} / {pages}')
+   if focus:
+    place_menu()
+    (first or dismiss).focus_set()
+   return first
+  if pages>1:
+   nav=tk.Frame(pane,bg=theme.TILE);nav.pack(fill='x',pady=(1,0))
+   prior=theme.button(nav,'Previous',lambda:None,padx=7,pady=5);prior.pack(side='left')
+   more=theme.button(nav,'Next',lambda:None,padx=8,pady=5);more.pack(side='right')
+   caption=theme.label(nav,'',anchor='center',bg=theme.TILE);caption.pack(fill='x',expand=True)
+   for widget in (prior,more):bind_navigation(widget)
+  first=page(0,focus=False)
+  place_menu()
+  win.update_idletasks()
+  if console_drawer is pane and pane.winfo_viewable():
+   pane.grab_set()
+   console_arrow.configure(text='\u25b4')
+   (first or dismiss).focus_set()
+  else:close_console_drawer()
+  return 'break'
+
  for i,n in enumerate(MODES):
   fill,hover=theme.mode_colors(n)
   frame=theme.ModeTile(grid,n)
@@ -866,14 +1192,35 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   tiles[n]=frame
   button=tk.Button(frame,text=n,command=lambda z=n:setmode(z),font=('Segoe UI',11),bg=fill,fg=fg,activebackground=hover,activeforeground=fg,disabledforeground=muted,highlightthickness=0,relief='flat',cursor='hand2',padx=4,pady=2,bd=0,takefocus=True)
   if icons[n]:button.configure(image=icons[n],compound='left')
-  button.pack(fill='x',padx=9,pady=(4,0));buttons.append(button)
+  split=n=='Console' and bool(mode_apps.console_alternate_paths())
+  button.pack(fill='x',padx=(9,57) if split else 9,pady=(4,0));buttons.append(button)
+  if n=='Console':
+   console_arrow=tk.Button(frame,text='\u25be',font=('Segoe UI Symbol',14),bg=hover,fg=fg,
+      activebackground=fill,activeforeground=fg,disabledforeground=muted,
+      relief='flat',bd=0,highlightthickness=1,highlightbackground=hover,padx=1,pady=0,
+      cursor='hand2',takefocus=True)
+   if split:console_arrow.place(relx=1.0,x=-5,y=4,anchor='ne',width=48,relheight=1.0,height=-8)
+   theme.rounded(console_arrow,8)
+   console_arrow.configure(command=open_console_menu)
+   console_arrow.bind('<Return>',open_console_menu)
+   button.bind('<Button-3>',open_console_menu)
+   theme.tooltip(console_arrow,'Choose a different launcher for this session. Your usual Console startup apps stay unchanged.')
   frame.outline.bind('<Button-1>',lambda _,b=button:b.invoke())
   hint=tk.Label(frame,text=details[n],font=('Segoe UI',8),fg=muted,bg=fill)
   mode_hints[n]=hint
-  hint.pack(fill='x',padx=9,pady=(0,4))
+  hint.pack(fill='x',padx=(9,57) if split else 9,pady=(0,4))
   hint.bind('<Button-1>',lambda _,b=button:b.invoke())
 
   button.bind('<Return>',lambda _,b=button:b.invoke())
+ def refresh_console_arrow():
+  visible=bool(mode_apps.console_alternate_paths())
+  if visible:console_arrow.place(relx=1.0,x=-5,y=4,anchor='ne',width=48,relheight=1.0,height=-8)
+  else:
+   close_console_drawer()
+   console_arrow.place_forget()
+  for w in (buttons[MODES.index('Console')],mode_hints['Console']):
+   w.pack_configure(padx=(9,57) if visible else 9)
+  fit_menu()
  def control_section(title,icon):
   section=tk.Frame(shell,bg=bg)
   tk.Frame(section,bg=border,height=1).pack(fill='x')
@@ -1007,8 +1354,8 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   resolution_window=resolution_dialog()
  def show_projection():
   nonlocal resolution_window
-  if busy or win.grab_current() or current_mode()!='Console':return
-  dialog=theme.dialog_for(win,'Console display layout')
+  if busy or win.grab_current() or current_mode() not in PROJECTION_MODES:return
+  dialog=theme.dialog_for(win,'Display layout')
   counter=tk.StringVar(dialog)
   theme.label(dialog,textvariable=counter,wraplength=300).pack(fill='x',pady=(0,8))
   row=tk.Frame(dialog,bg=theme.BG);row.pack(fill='x')
@@ -1051,6 +1398,7 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   theme.open_dialog(dialog)
  def quit_menu():
   nonlocal tray
+  win._app_closing=True
   if resolution_window and resolution_window[0].winfo_exists():resolution_window[1]()
   if tray is not None:
    tray.close();tray=None
@@ -1058,8 +1406,21 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
 
  def close_menu():
   nonlocal detector
+  close_console_drawer()
+  if settings_host is not None:
+   # Let native prompts finish before hiding the main window.
+   grabbed=win.grab_current()
+   if grabbed is not None and grabbed is not win:
+    grabbed.lift();return
+   win._hiding_app=True
+   try:settings_host.destroy()
+   finally:win._hiding_app=False
   if resolution_window and resolution_window[0].winfo_exists():resolution_window[1]()
-  if tray is None:quit_menu();return
+  if tray is None:
+   if vr_session.active:
+    win.withdraw()
+   else:quit_menu()
+   return
   grabbed=win.grab_current()
   if grabbed is not None and grabbed is not win:
    grabbed.lift();return
@@ -1077,17 +1438,11 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   schedule_reflow()
 
  def open_from_tray():
-  if not busy and not win.grab_current():
-   observed=current_mode()
-   paint_selection(observed)
-   refresh_audio_dropdown()
-   scan_gamepads(force=True)
-   refresh_builtin_gamepad()
-   refresh_extra_controls(observed)
-   status.set(observed+' Mode active.' if observed else 'Choose a mode to switch.')
-   label.configure(fg=muted)
   show_compact_menu()
   win.lift()
+  # The panel is already mapped when these checks run.
+  win.after(25,request_panel_refresh)
+  win.after(25,lambda:scan_gamepads(force=True))
 
  def tray_command(action):
   open_from_tray()
@@ -1132,7 +1487,28 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    tray.close();tray=None
 
  def edit_settings():
-  dialog=theme.dialog_for(win,'Companion settings')
+  nonlocal settings_host
+  if settings_host is not None:return settings_host
+  if win.grab_current() is not None:return None
+  close_console_drawer()
+  def return_to_modes():
+   nonlocal settings_host
+   settings_host=None
+   panel.pack(fill='both',expand=True)
+   if win.winfo_exists():
+    fit_menu()
+    if win.winfo_viewable():settings_button.focus_set()
+  dialog=theme.SettingsMount(win,return_to_modes,preferred_menu_height())
+  settings_host=dialog
+  stack=theme.SettingsStack(dialog)
+  general,display,launchers,devices=(stack.groups[k] for k in ('General','Displays','Launchers','Devices'))
+  def section(parent,title):
+   theme.label(parent,title.upper(),muted=True,font=(theme.FACE,9,'bold')).pack(fill='x',pady=(7,4))
+  def row_button(parent,title,action,tip=None):
+   btn=theme.button(parent,title,action,anchor='w',pady=7)
+   btn.pack(fill='x',pady=(0,5))
+   if tip:theme.tooltip(btn,tip)
+   return btn
   from companion_startup import startup_setting
   launcher=ROOT/'Ally Companion.exe'
   try:prior_start=startup_setting(launcher)
@@ -1141,21 +1517,83 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   enabled=tk.BooleanVar(dialog,value=tray is not None)
   start=tk.BooleanVar(dialog,value=bool(prior_start))
   beta_updates=tk.BooleanVar(dialog,value=preferences.get('beta_updates') is True)
-  theme.checkbox(dialog,'Use dark appearance',dark).pack(fill='x',pady=(0,3))
-  theme.checkbox(dialog,'Show Windows tray icon',enabled).pack(fill='x',pady=(0,3))
-  theme.checkbox(dialog,'Start with Windows',start,enabled=prior_start is not None).pack(fill='x',pady=(0,4))
+  section(general,'Appearance')
+  theme.checkbox(general,'Use dark appearance',dark).pack(fill='x',pady=(0,3))
+  show_tips=tk.BooleanVar(dialog,value=preferences.get('tooltips',True) is not False)
+  saving_tips=False
+  def save_tips():
+   nonlocal saving_tips
+   if saving_tips:return
+   value=show_tips.get()
+   try:write_json(PREFERENCES,{**preferences,'tooltips':value})
+   except OSError as ex:
+    saving_tips=True
+    try:show_tips.set(preferences.get('tooltips',True) is not False)
+    finally:saving_tips=False
+    messagebox.showerror('Companion settings','Could not save tooltip setting: '+str(ex),parent=dialog)
+    return
+   preferences['tooltips']=value
+   theme.set_tooltips_enabled(win,value)
+  tip_check=theme.checkbox(general,'Show tooltips',show_tips)
+  tip_check.pack(fill='x',pady=(0,3))
+  theme.tooltip(tip_check,'Show brief explanations when you hover over or tab to a control.')
+  show_tips.trace_add('write',lambda *_:save_tips())
+  section(general,'Windows')
+  tray_check=theme.checkbox(general,'Show Windows tray icon',enabled)
+  tray_check.pack(fill='x',pady=(0,3))
+  theme.tooltip(tray_check,'Keep Ally Companion within reach from the notification area when its panel is closed.')
+  theme.checkbox(general,'Start with Windows',start,enabled=prior_start is not None).pack(fill='x',pady=(0,4))
   if prior_start is None:
-   theme.label(dialog,'Windows Startup is unavailable.',muted=True,wraplength=344).pack(fill='x',pady=(0,4))
-  theme.label(dialog,'Starts quietly in the tray without switching modes or opening apps.',
+   theme.label(general,'Windows Startup is unavailable.',muted=True,wraplength=344).pack(fill='x',pady=(0,4))
+  theme.label(general,'Starts quietly in the tray without switching modes or opening apps.',
               muted=True,wraplength=344).pack(fill='x',pady=(0,10))
   if updater.configured():
-   beta_check=theme.checkbox(dialog,'Include beta updates',beta_updates)
+   section(general,'Updates')
+   beta_check=theme.checkbox(general,'Include beta updates',beta_updates)
    beta_check.pack(fill='x',pady=(0,3))
    theme.tooltip(beta_check,'On: Check for stable and beta releases.\nOff: Check for stable releases only.\nYou always choose whether to install.')
+  about_title='Ally Companion  |  Beta '+updater.VERSION
+  about_purpose=('I wanted my ROG Ally to feel like a console on the big screen, then switch back '
+                 'to handheld or my PC setup without hunting through Windows settings. '
+                 'Ally Companion makes that a one-click switch for displays, audio, and controls.')
+  about_invitation=("If you'd like to improve Ally Companion or bring any of its features into your own project, "
+                    "I'd love to see what you build.")
+  about_beta='Independent beta. Tested on the original ROG Ally Z1 Extreme. G-Helper is optional.'
+  about_credits='Ivan Linares: concept and testing. Owly: development.'
+  ghelper_release='https://github.com/seerge/g-helper/releases/latest'
+  def open_ghelper_release():
+   import webbrowser
+   if not webbrowser.open(ghelper_release):
+    messagebox.showinfo('G-Helper',ghelper_release,parent=win)
+  def open_about():
+   page=theme.dialog_for(dialog,'About Ally Companion')
+   body_font=(theme.FACE,12)
+   detail_font=(theme.FACE,11)
+   wrap=354  # Leave room for the settings scrollbar on short screens.
+   theme.label(page,about_title,font=(theme.FACE,14,'bold'),wraplength=wrap).pack(fill='x',pady=(0,10))
+   theme.label(page,about_purpose,font=body_font,wraplength=wrap).pack(fill='x',pady=(0,10))
+   theme.label(page,about_invitation,font=body_font,wraplength=wrap).pack(fill='x',pady=(0,10))
+   theme.label(page,about_beta,font=detail_font,muted=True,wraplength=wrap).pack(fill='x',pady=(0,12))
+   theme.label(page,'Credits',font=(theme.FACE,12,'bold')).pack(fill='x')
+   theme.label(page,about_credits,font=detail_font,muted=True,wraplength=wrap).pack(fill='x',pady=(3,4))
+   thanks=tk.Frame(page,bg=theme.BG);thanks.pack(fill='x',pady=(0,12))
+   theme.label(thanks,'Thanks to ',font=detail_font,muted=True).pack(side='left')
+   helper_link=theme.button(thanks,'G-Helper',open_ghelper_release,font=(theme.FACE,11,'underline'),
+                            plain=True,padx=0,pady=0)
+   helper_link.pack(side='left')
+   theme.label(thanks,' and its contributors.',font=detail_font,muted=True).pack(side='left')
+   theme.tooltip(helper_link,'Latest G-Helper release on GitHub',above=True)
+   theme.button(page,'View project on GitHub',open_project,anchor='w',font=detail_font).pack(fill='x')
+   return theme.open_dialog(page)
+  about_link=row_button(general,'About Ally Companion',open_about)
+  theme.tooltip(about_link,'\n\n'.join((about_title,about_purpose,about_invitation,about_beta,about_credits+' Thanks to the G-Helper contributors.',
+                                         'Select About to open the GitHub link.')),
+                wraplength=310,above=True)
   desk_auto=tk.BooleanVar(dialog,value=preferences.get('desk_auto',True) is True)
-  desk_check=theme.checkbox(dialog,'Auto-switch between PC and Handheld (ex: KVM Switch)',desk_auto)
+  section(display,'PC and Handheld')
+  desk_check=theme.checkbox(display,'Auto-mode switch (ex: KVM switch)',desk_auto)
   desk_check.pack(fill='x',pady=(0,3))
-  theme.tooltip(desk_check,'Sharing monitors with another PC through a KVM?\n\n1. Switch the KVM to the other PC. When Windows sees all your saved desk monitors disconnect, the Ally enters Handheld Mode.\n2. Switch the KVM back to the Ally. When those monitors and dock audio return, the Ally restores PC Mode.\n\nLeave Ally Companion in the tray for live switching, or reopen it to catch up.',wraplength=330)
+  theme.tooltip(desk_check,'Automatically switches between PC and Handheld when your saved desktop setup disconnects or reconnects.\n\nFor example, if you share displays with another computer through a KVM switch, switching away from the Ally enters Handheld when all saved displays disconnect. Switching back restores PC Mode when the displays and dock audio return.\n\nKeep Ally Companion in the tray to switch live, or reopen it to catch up.',wraplength=330)
   saving=False
   def save_preferences(changed):
    nonlocal prior_start,saving,desk_detector,desk_bootstrap
@@ -1201,21 +1639,13 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
      remember_desk_connection(None,None)
     if next_scheme!=theme.SCHEME:
      apply_scheme(next_scheme)
-     theme.dark_titlebar(dialog)
+     theme.dark_titlebar(win)
+     stack.render()
    finally:saving=False
   for key,var in [('theme',dark),('tray',enabled),('start',start),('beta',beta_updates),('desk_auto',desk_auto)]:
    var.trace_add('write',lambda *_,name=key:save_preferences(name))
-  tk.Frame(dialog,bg=theme.EDGE,height=1).pack(fill='x',pady=(0,8))
-  ghelper_settings(dialog,ROOT).pack(fill='x',pady=(0,10))
-  tk.Frame(dialog,bg=theme.EDGE,height=1).pack(fill='x',pady=(0,8))
-  theme.label(dialog,'Automation',font=(theme.FACE,11,'bold')).pack(fill='x')
   def open_child(open_dialog):
-   child=open_dialog()
-   if child is None:return
-   def restore(event):
-    if event.widget is child and dialog.winfo_exists():
-     dialog.after_idle(lambda: dialog.grab_set() if dialog.winfo_exists() and dialog.winfo_viewable() and not dialog.grab_current() else None)
-   child.bind('<Destroy>',restore,add='+')
+   return open_dialog()
   def open_auto():
    child=edit_auto(dialog)
    def refresh(event):
@@ -1223,18 +1653,248 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
      auto_settings.configure(text='Display auto-switch: '+(auto_mode or 'Off'))
    child.bind('<Destroy>',refresh,add='+')
    return child
-  theme.button(dialog,'First-time setup...',lambda:open_child(lambda:setup.open_setup(dialog,SETUP,PROFILE)),anchor='w').pack(fill='x',pady=(4,2))
-  section=tk.Frame(dialog,bg=theme.BG);section.pack(fill='x',pady=(5,10))
-  theme.button(section,'Startup apps...',lambda:open_child(lambda:show_settings(dialog,MODES))).pack(side='left',fill='x',expand=True,padx=(0,3))
-  auto_settings=theme.button(section,'Display auto-switch: '+(auto_mode or 'Off'),lambda:open_child(open_auto))
-  auto_settings.pack(side='left',fill='x',expand=True,padx=(3,0))
-  dialog.protocol('WM_DELETE_WINDOW',dialog.destroy)
-  return theme.open_dialog(dialog)
+  section(display,'External displays')
+  auto_settings=row_button(display,'Display auto-switch: '+(auto_mode or 'Off'),open_auto,
+                           'Choose whether connecting an external display switches to TV or Console Mode.')
+  theme.label(display,'Choose what happens when a TV or monitor connects.',muted=True,
+              wraplength=365).pack(fill='x',pady=(0,5))
+  section(launchers,'Startup')
+  row_button(launchers,'Startup apps...',lambda:show_settings(dialog,MODES),
+             'Choose which apps open automatically when you enter each mode.')
+  section(launchers,'Console mode')
+  row_button(launchers,'Console arrow (alt. launcher setups)',lambda:mode_apps.edit_console_arrow(dialog,refresh_console_arrow),
+             'Add alternate launchers to the arrow beside Console. Pick one for a single session without changing your usual startup apps.')
+  section(devices,'Setup')
+  row_button(devices,'First-time setup...',lambda:setup.open_setup(dialog,SETUP,PROFILE),
+             'Set up PC Mode for a dock with an audio output and one or more external displays. You can also choose audio devices and a Console gamepad.')
+  ghelper_settings(devices,ROOT).pack(fill='x',pady=(7,10))
+  section(devices,'Virtual reality')
+  def edit_loading():
+   from tkinter import filedialog,colorchooser,simpledialog,ttk
+   child=theme.dialog_for(dialog,'Console loading screens')
+   opts=theme.LoadingScreens.options(loading_options())
+   enabled=tk.BooleanVar(child,value=opts['enabled'])
+   screen=tk.StringVar(child,value=theme.LoadingScreens.FALLBACK)
+   artwork=tk.StringVar(child)
+   mappings=tk.StringVar(child)
+   def commit():
+    saved={**preferences,'console_loading':theme.LoadingScreens.options({**opts,'enabled':enabled.get()})}
+    try:write_json(PREFERENCES,saved)
+    except OSError as ex:
+     messagebox.showerror('Console loading screens',str(ex),parent=child);return False
+    preferences.clear();preferences.update(saved)
+    return True
+   theme.checkbox(child,'Show while a Console app opens',enabled).pack(fill='x',pady=(0,6))
+   theme.label(child,'ROG Ally is the fallback for unmapped launchers.',muted=True,anchor='w').pack(fill='x',pady=(0,5))
+   row=tk.Frame(child,bg=theme.BG);row.pack(fill='x',pady=(0,4))
+   picker=ttk.Combobox(row,textvariable=screen,state='readonly',width=21)
+   picker.pack(side='left',fill='x',expand=True,padx=(0,5))
+   def add():
+    existing=[n for n in theme.LoadingScreens.saved_profiles(opts,HERE) if n not in theme.LoadingScreens.profile_names(opts,HERE)]
+    chooser=theme.dialog_for(child,'Add a loading screen')
+    def continue_with(name):
+     chooser.destroy()
+     map_launcher(name)
+    if existing:
+     choice=ttk.Combobox(chooser,values=existing,state='readonly')
+     choice.current(0);choice.pack(fill='x',pady=(0,5))
+     theme.button(chooser,'Map this screen...',lambda:continue_with(choice.get())).pack(fill='x',pady=(0,5))
+    def custom_name():
+     name=simpledialog.askstring('New loading screen','Name this loading screen:',parent=chooser)
+     if not name or not name.strip():return
+     name=name.strip()
+     if len(name)>36 or name.casefold() in {s.casefold() for s in (*theme.LoadingScreens.PRESETS,*opts['screens'])}:
+      messagebox.showerror('New loading screen','Choose a unique name of up to 36 characters.',parent=chooser);return
+     continue_with(name)
+    theme.button(chooser,'New custom screen...',custom_name).pack(fill='x')
+    chooser.bind('<Destroy>',lambda e:child.grab_set() if e.widget is chooser and child.winfo_exists() else None)
+    theme.open_dialog(chooser,width=294)
+   theme.button(row,'+ New',add).pack(side='left')
+   theme.label(child,textvariable=artwork,muted=True,anchor='w',width=41).pack(fill='x')
+   def custom():
+    file=filedialog.askopenfilename(parent=child,title='Choose a loading-screen logo',filetypes=[('PNG image','*.png')])
+    if not file:return
+    try:
+     path=pathlib.Path(file)
+     if path.suffix.lower()!='.png' or path.stat().st_size>10_000_000:raise ValueError('Choose a PNG smaller than 10 MB.')
+     with path.open('rb') as stream:head=stream.read(24)
+     if len(head)!=24 or head[:8]!=b'\x89PNG\r\n\x1a\n' or max(int.from_bytes(head[16:20],'big'),int.from_bytes(head[20:24],'big'))>4096:
+      raise ValueError('Choose a PNG up to 4096 pixels wide or tall.')
+     tk.PhotoImage(master=child,file=str(path))
+    except (OSError,ValueError,tk.TclError) as ex:
+     messagebox.showerror('Console loading screens',str(ex),parent=child);return
+    opts['screens'].setdefault(screen.get(),{})['path']=str(path)
+    if commit():refresh()
+   def color(slot,default):
+    initial=opts['screens'].get(screen.get(),{}).get(slot,default)
+    rgb,choice=colorchooser.askcolor(color=initial,parent=child)
+    if choice:
+     opts['screens'].setdefault(screen.get(),{})[slot]=choice
+     if commit():refresh()
+   def set_background_image(file):
+    name=screen.get()
+    previous=theme.LoadingScreens.options(opts)
+    entry=opts['screens'].setdefault(name,{})
+    if file:entry['background_image']=str(file)
+    else:entry.pop('background_image',None)
+    if commit():refresh()
+    else:opts.clear();opts.update(previous)
+   def choose_background():
+    file=filedialog.askopenfilename(parent=child,title='Choose a background image',
+                                    filetypes=[('PNG or JPEG image','*.png *.jpg *.jpeg')])
+    if not file:return
+    try:
+     path=pathlib.Path(file)
+     if path.suffix.lower() not in ('.png','.jpg','.jpeg') or path.stat().st_size>25_000_000:
+      raise ValueError('Choose a PNG or JPEG smaller than 25 MB.')
+     theme.scaled_png(path,64,36,fill=True)
+    except (OSError,ValueError) as ex:
+     messagebox.showerror('Background image','Could not open this image. '+str(ex),parent=child);return
+    set_background_image(path)
+   def preview():
+    bounds=displays.loading_screen_bounds()
+    logo,accent,background,background_image=theme.LoadingScreens.appearance(opts,screen.get(),HERE)
+    if bounds:
+     cover=theme.console_cover(win,bounds,logo,preview=True,accent=accent,background=background,background_image=background_image)
+     cover.grab_set()
+     cover.bind('<Destroy>',lambda e:child.grab_set() if e.widget is cover and child.winfo_exists() else None)
+   row=tk.Frame(child,bg=theme.BG);row.pack(fill='x',pady=(4,4))
+   for title,fn in [('Choose PNG...',custom),('BG color',lambda:color('background','#080a12')),
+                    ('Accent',lambda:color('accent','#ed4161')),('Preview',preview)]:
+    theme.button(row,title,fn).pack(side='left',fill='x',expand=True,padx=(0,3))
+   def reset():
+    name=screen.get()
+    if name in theme.LoadingScreens.PRESETS:
+     opts['screens'].pop(name,None)
+    elif messagebox.askyesno('Remove loading screen',f'Remove {name}? Its launchers will use ROG Ally.',parent=child):
+     theme.LoadingScreens.remove_profile(opts,name);screen.set(theme.LoadingScreens.FALLBACK)
+    else:return
+    if commit():refresh()
+   bg_row=tk.Frame(child,bg=theme.BG);bg_row.pack(fill='x',pady=(0,3))
+   choose_bg=theme.button(bg_row,'Background image...',choose_background)
+   choose_bg.pack(side='left',fill='x',expand=True,padx=(0,4))
+   clear_bg=theme.button(bg_row,'Clear image',lambda:set_background_image(None))
+   clear_bg.pack(side='left',fill='x',expand=True)
+   theme.label(child,'Use an image at least as large as your screen (3840 × 2160 for 4K). Match your screen\'s aspect ratio to avoid cropping.',
+               muted=True,anchor='w',justify='left',wraplength=320).pack(fill='x',pady=(0,5))
+   reset_button=theme.button(child,'Restore default art',reset)
+   reset_button.pack(fill='x',pady=(0,5))
+   theme.label(child,'Mapped launchers',anchor='w').pack(fill='x')
+   mapped=tk.Listbox(child,height=2,width=39,bg=theme.TILE,fg=theme.FG,
+                     selectbackground=theme.PRIMARY,selectforeground=theme.FG,exportselection=False)
+   mapped.pack(fill='x',pady=(2,4))
+   keys=[]
+   def refresh(*_):
+    active=theme.LoadingScreens.profile_names(opts,HERE)
+    if screen.get() not in active:screen.set(theme.LoadingScreens.FALLBACK)
+    name=screen.get()
+    picker.configure(values=active)
+    path=opts['screens'].get(name,{}).get('path')
+    art=pathlib.Path(path).name if path else ('Original logo' if name in theme.LoadingScreens.PRESETS else 'No logo set; uses ROG Ally')
+    artwork.set(art if len(art)<41 else art[:37]+'...')
+    mapping_state='disabled' if name==theme.LoadingScreens.FALLBACK else 'normal'
+    map_button.configure(state=mapping_state)
+    unmap_button.configure(state=mapping_state)
+    bg=opts['screens'].get(name,{}).get('background_image')
+    clear_bg.configure(state=('normal' if bg else 'disabled'))
+    choose_bg.configure(text='Change background image...' if bg else 'Background image...')
+    reset_button.configure(text='Restore default art' if name in theme.LoadingScreens.PRESETS else 'Remove this screen')
+    keys[:]=[k for k,v in opts['assignments'].items() if v==name]
+    mapped.delete(0,'end')
+    for app in keys:mapped.insert('end',mode_apps.console_alternate_name(pathlib.Path(app)))
+   def map_launcher(name=None):
+    name=name or screen.get()
+    if name==theme.LoadingScreens.FALLBACK:return
+    chooser=theme.dialog_for(child,'Map a launcher')
+    def apply(path):
+     try:app=mode_apps._app_path(str(path))
+     except ValueError as ex:messagebox.showerror('Map a launcher',str(ex),parent=chooser);return
+     before=theme.LoadingScreens.options(opts)
+     if name not in theme.LoadingScreens.PRESETS:opts['screens'].setdefault(name,{})
+     theme.LoadingScreens.map_app(opts,app,name)
+     if commit():
+      screen.set(name);chooser.destroy();child.grab_set();refresh()
+     else:
+      opts.clear();opts.update(before)
+    try:
+     config=mode_apps._read()
+     entry=config.get('Console',{})
+     startup=entry.get('apps',[]) if isinstance(entry,dict) else []
+     paths={theme.LoadingScreens.key(p):pathlib.Path(p) for p in [*startup,*mode_apps.console_alternate_paths()]}
+    except (OSError,ValueError,TypeError):
+     paths={}
+    candidates=list(paths.values())
+    if candidates:
+     choices=ttk.Combobox(chooser,state='readonly',values=[f'{i+1}. {mode_apps.console_alternate_name(p)}'
+                                                            for i,p in enumerate(candidates)],width=29)
+     choices.current(0);choices.pack(fill='x',pady=(0,4))
+     theme.button(chooser,'Assign selected launcher',lambda:apply(candidates[choices.current()])).pack(fill='x',pady=(0,5))
+    def browse():
+     file=filedialog.askopenfilename(parent=chooser,title='Choose a launcher',filetypes=[('Apps or shortcuts','*.exe *.lnk')])
+     if file:apply(file)
+    theme.button(chooser,'Browse for app or shortcut...',browse).pack(fill='x')
+    chooser.bind('<Destroy>',lambda e:child.grab_set() if e.widget is chooser and child.winfo_exists() else None)
+    theme.open_dialog(chooser,width=294)
+   def unmap():
+    if screen.get()==theme.LoadingScreens.FALLBACK:return
+    choice=mapped.curselection()
+    if choice:
+     opts['assignments'].pop(keys[choice[0]],None)
+     if commit():refresh()
+   row=tk.Frame(child,bg=theme.BG);row.pack(fill='x')
+   map_button=theme.button(row,'Map launcher...',map_launcher)
+   map_button.pack(side='left',fill='x',expand=True,padx=(0,4))
+   unmap_button=theme.button(row,'Unmap selected',unmap)
+   unmap_button.pack(side='left',fill='x',expand=True)
+   enabled.trace_add('write',lambda *_:commit())
+   picker.bind('<<ComboboxSelected>>',refresh)
+   refresh()
+   return theme.open_dialog(child,width=352)
+  row_button(launchers,'Console loading screens...',edit_loading,
+             'Cover the desktop while a Console launcher opens. Customize the fallback or match a screen to a specific launcher.')
+  enabled_vr=tk.BooleanVar(dialog,value=vr_enabled)
+  vr_options=theme.button(devices,'VR startup apps...',lambda:open_child(lambda:mode_apps.show_vr_settings(dialog)),anchor='w')
+  theme.tooltip(vr_options,'Choose what Prepare VR starts and which app regains focus after VR ends.')
+  def show_vr_options():
+   if enabled_vr.get():vr_options.pack(fill='x',pady=(2,5))
+   else:vr_options.pack_forget()
+  def set_vr_enabled():
+   nonlocal vr_enabled
+   try:
+    if enabled_vr.get() and not mode_apps.configure_vr(dialog):
+     enabled_vr.set(False);return
+    mode_apps.enable_vr(enabled_vr.get())
+   except OSError as ex:
+    enabled_vr.set(vr_enabled)
+    theme.notice(dialog,'VR tools','Could not save this setting: '+str(ex),False)
+    return
+   vr_enabled=enabled_vr.get()
+   show_vr_options()
+   refresh_extra_controls(current_mode())
+   fit_menu()
+  vr_toggle=theme.checkbox(devices,'Enable VR tools',enabled_vr)
+  vr_toggle.configure(command=set_vr_enabled)
+  vr_toggle.pack(fill='x',pady=(0,4))
+  theme.tooltip(vr_toggle,'Show Prepare VR and VR Readiness Check in all four modes. Nothing starts automatically.')
+  show_vr_options()
+  transition=theme.capture_settings_transition(panel)
+  panel.pack_forget()
+  dialog.pack(fill='both',expand=True)
+  if win.winfo_viewable():
+   win.grab_set()
+   stack.back.focus_set()
+  theme.open_dialog(dialog)
+  if transition:transition.animate()
+  return dialog
 
  settings_button=theme.button(header,'\u2699',edit_settings,font=('Segoe UI Symbol',12),padx=6,pady=1,plain=True)
+ initial_header_height=max(heading.winfo_reqheight(),settings_button.winfo_reqheight())
+ gear_side=initial_header_height-2*int(settings_button.cget('highlightthickness'))
+ theme.settings_gear(settings_button,gear_side)
  theme.tooltip(settings_button,'Settings')
  def open_settings_key(_):
-  if not win.grab_current():settings_button.invoke()
+  if settings_host is not None:settings_host.destroy()
+  elif not win.grab_current():settings_button.invoke()
   return 'break'
  win.bind('<Alt-s>',open_settings_key)
  settings_button.pack(side='right')
@@ -1260,9 +1920,11 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
  audio_menu=tk.Menu(audio_dropdown,tearoff=False)
  audio_dropdown.configure(menu=audio_menu)
 
- def refresh_audio_dropdown():
-  try:endpoints,roles=audio.inspect()
-  except (OSError,RuntimeError):endpoints,roles={},[None,None,None]
+ def refresh_audio_dropdown(snapshot=None):
+  if snapshot is not None:endpoints,roles=snapshot
+  else:
+   try:endpoints,roles=audio.inspect()
+   except (OSError,RuntimeError):endpoints,roles={},[None,None,None]
   current=roles[1]
   name=endpoints.get(current,'Choose output' if endpoints else 'No playback devices')
   audio_caption.set(name if len(name)<=31 else name[:28]+'...')
@@ -1355,8 +2017,9 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   threading.Thread(target=probe,daemon=True).start()
  def watch_gamepads():
   scan_gamepads()
-  if not busy and win.winfo_viewable():refresh_builtin_gamepad()
-  win.after(600,watch_gamepads)
+  visible=win.winfo_viewable()
+  if visible and not busy and not win.grab_current():refresh_builtin_gamepad()
+  win.after(1000 if visible else 1800,watch_gamepads)
  def rebuild_gamepad_menu():
   scan_gamepads()
   pads_menu.delete(0,'end')
@@ -1419,21 +2082,31 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   try:enabled=built_in_pad.enabled()
   except OSError:enabled=None
   if not builtin_button.winfo_manager():builtin_button.pack(fill='x',pady=(4,0))
-  builtin_checked.set(enabled is True)
-  builtin_button.configure(text=' Ally built-in gamepad' if enabled is not None else ' Ally gamepad unavailable',
-                          state='disabled' if enabled is None or busy else 'normal')
+  checked=enabled is True
+  text=' Ally built-in gamepad' if enabled is not None else ' Ally gamepad unavailable'
+  state='disabled' if enabled is None or busy else 'normal'
+  if builtin_checked.get()!=checked:builtin_checked.set(checked)
+  if builtin_button.cget('text')!=text or str(builtin_button.cget('state'))!=state:
+   builtin_button.configure(text=text,state=state)
 
  extras=tk.Frame(shell,bg=bg);extras.pack(fill='x',pady=(9,0))
  for i in range(2):extras.columnconfigure(i,weight=1,uniform='extra')
  def extra(title,row,col,command):
   b=theme.button(extras,title,command,anchor='w')
   b.grid(row=row,column=col,sticky='ew',padx=(0,3) if col==0 else (3,0),pady=(0,5));buttons.append(b);return b
- ready_button=extra('Console Readiness Check',0,0,lambda:setmode('Ready'))
- undo_button=extra('Undo last switch',0,1,lambda:setmode('Undo'))
+ ready_button=extra('Console Readiness Check',0,1,lambda:setmode('Ready'))
+ undo_button=extra('Undo last switch',0,0,lambda:setmode('Undo'))
+ vr_button=extra('Prepare VR',1,0,lambda:setmode('VR'))
+ vr_check=extra('VR Readiness Check',1,1,lambda:setmode('VRCheck'))
+ for w in (vr_button,vr_check):w.grid_remove()
+ theme.tooltip(vr_button,'Start the apps listed under Settings → VR startup apps.')
  undo_button.configure(state='normal' if UNDO.is_file() else 'disabled')
- auto_mode,approved=load_auto()
+ auto_mode,approved,routes=load_auto()
 
- def refresh_extra_controls(mode,active=None,duplicated=False):
+ def refresh_extra_controls(mode,active=None,duplicated=False,timing_snapshot=None):
+  for w in (vr_button,vr_check):
+   if vr_enabled and mode in VR_MODES:w.grid();w.configure(state='disabled' if busy else 'normal')
+   else:w.grid_remove()
   if active is None:
    try:
     paths,_=displays.query()
@@ -1445,7 +2118,8 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   desk_ready=panel_on and ext_on
   show_timing=bool(active) and mode in MODES
   label_timing='Resolution & refresh rate'
-  if show_timing and not selftest:
+  if timing_snapshot is not None:show_timing,label_timing=timing_snapshot
+  elif show_timing and not selftest:
    try:
     targets=displays.timing_targets(mode)
     show_timing=bool(targets)
@@ -1453,14 +2127,15 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
      timing=displays.enum_mode(targets[0][1],0xffffffff)
      if timing:label_timing=format_timing(timing)+'  ...'
    except (OSError,RuntimeError):show_timing=False
-  show_projection=mode=='Console' and bool(displays.console_pair(active))
+  show_projection=mode in PROJECTION_MODES and bool(displays.console_pair(active))
   show_save=mode=='PC' or (mode is None and not PROFILE.exists() and desk_ready)
   show_panel=ext_on and mode in ('PC','TV','Console')
   for widget in (save,panel_button,resolution,projection_button,projection_row):widget.pack_forget()
   if show_save:
    save.configure(state='normal' if desk_ready else 'disabled');save.pack(fill='x')
   if show_panel and not (mode=='Console' and duplicated):
-   panel_button.configure(text='Turn Ally screen off' if panel_on else 'Turn Ally screen on',state='normal')
+   locked=mode=='TV' and duplicated
+   panel_button.configure(text='Ally screen on (duplicated)' if locked else ('Turn Ally screen off' if panel_on else 'Turn Ally screen on'),state='disabled' if locked else 'normal')
    panel_button.pack(fill='x',pady=(6,0) if show_save else (0,0))
   if show_timing or show_projection:
    projection_row.pack(fill='x',pady=(4,0) if panel_button.winfo_manager() or save.winfo_manager() else (0,0))
@@ -1487,15 +2162,22 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    user32.SetWindowPos.restype=wt.BOOL
    user32.SetWindowPos(hwnd,None,0,0,0,0,0x0037)  # FRAMECHANGED, without moving or activating
 
+ def preferred_menu_height():
+  return max(320,shell.winfo_reqheight()+header.winfo_reqheight()+footer.winfo_reqheight()+27)
+
  def fit_menu():
+  if settings_host is not None:
+   settings_host._settings_stack.fit()
+   return
   # Read requested content height, not the live dimensions Windows may
   # temporarily report while moving between different monitor scale settings.
   if win.state()=='zoomed':win.state('normal')
-  desired=max(320,shell.winfo_reqheight()+5)
-  hwnd=displays.u.GetParent(win.winfo_id()) or win.winfo_id()
-  usable=displays.menu_client_height(hwnd) if win.winfo_viewable() else None
-  win.geometry(f'{theme.WIDTH}x{min(desired,usable) if usable else desired}')
+  layout_footer()
   win.update_idletasks()
+  height=theme.panel_height(win,preferred_menu_height())
+  win.geometry(f'{theme.WIDTH}x{height}')
+  win.update_idletasks()
+  scroll_metrics()
 
  reflow_token=0
  def cancel_reflow():
@@ -1511,7 +2193,6 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    displays.put_menu_on_panel(hwnd)
    win.update_idletasks()
    fit_menu()
-   fit_menu()  # The status label can wrap differently after the first fit.
    close_only_caption()
    displays.put_menu_on_panel(hwnd)
    redraw=displays.u.RedrawWindow
@@ -1527,15 +2208,12 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   # The shell may finish relocating/rescaling windows after our switch returns.
   for delay in (180,650):
    win.after(delay,lambda t=token:reflow_menu(t))
- mode=current_mode()
+ mode=None
  paint_selection(mode)
- if mode:status.set(mode+' Mode active.')
  audio_controls.pack(fill='x',pady=(5,0))
  pad_controls.pack(fill='x',pady=(5,0))
- refresh_audio_dropdown()
- if not selftest:refresh_builtin_gamepad()
- label.pack(fill='x',pady=(9,0));label.bind('<Configure>',lambda e:label.configure(wraplength=max(290,e.width-2)))
- tk.Frame(footer,bg=border,height=1).pack(fill='x',pady=(0,6))
+ footer.columnconfigure(0,weight=1)
+ tk.Frame(footer,bg=border,height=1).grid(row=0,column=0,columnspan=3,sticky='ew',pady=(0,6))
  def start_update():
   if busy or win.grab_current():return
   open_updater(win,ROOT,quit_menu,preferences.get('beta_updates') is True,on_check=badge.record_manual)
@@ -1543,11 +2221,12 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
                             state='normal' if updater.configured() else 'disabled',
                             font=(theme.FACE,9),padx=7,pady=3,
                             cursor='hand2' if updater.configured() else 'arrow',takefocus=updater.configured())
- update_button.pack(side='right')
+ update_button.grid(row=1,column=2,sticky='e')
  from companion_update_ui import BadgeMonitor,open_updater
  def paint_update_badge(available):
   update_button.configure(text='\u25cf Update available' if available else 'Update',
-                          highlightbackground=theme.RED if available else theme.EDGE)
+                           highlightbackground=theme.RED if available else theme.EDGE)
+  schedule_footer_layout()
  badge=BadgeMonitor(paint_update_badge)
  def poll_update_badge():
   badge.tick(preferences.get('beta_updates') is True,
@@ -1560,27 +2239,76 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
   if not webbrowser.open(project_url):messagebox.showinfo('Ally Companion',project_url,parent=win)
  project_link=theme.button(footer,'Beta '+updater.VERSION,open_project,font=(theme.FACE,9,'underline'),plain=True,bg=bg,
                           highlightthickness=1,highlightbackground=bg,padx=3,pady=2)
- project_link.pack(side='left')
- refresh_extra_controls(mode)
+ project_link.grid(row=1,column=1,sticky='e',padx=(3,4))
+ footer_layout=None
+ footer_job=None
+ def layout_footer():
+  nonlocal footer_layout
+  width=footer.winfo_width()
+  if width<=1:width=max(win.winfo_width(),theme.WIDTH)-2*int(panel.cget('padx'))
+  # Measure the real font and button widths, including a wider update badge.
+  # Move longer messages onto a full-width row rather than squeezing them.
+  width=max(1,width)
+  inline_width=width-project_link.winfo_reqwidth()-update_button.winfo_reqwidth()-14
+  message=status.get()
+  text_width=win.tk.call('font','measure',label.cget('font'),message)
+  full='\n' in message or text_width>inline_width
+  wrap=max(1,width-6 if full else inline_width)
+  key=(full,wrap,message)
+  if footer_layout==key:return False
+  footer_layout=key
+  label.configure(wraplength=wrap)
+  label.grid(row=2 if full else 1,column=0,columnspan=3 if full else 1,
+             sticky='ew',padx=(0,0 if full else 5),pady=(4 if full else 0,0))
+  return True
+ def refresh_footer_layout():
+  nonlocal footer_job
+  footer_job=None
+  changed=layout_footer()
+  if changed and settings_host is None:fit_menu()
+ def schedule_footer_layout(*_):
+  nonlocal footer_job
+  if footer_job is None:footer_job=win.after_idle(refresh_footer_layout)
+ status.trace_add('write',schedule_footer_layout)
+ footer.bind('<Configure>',schedule_footer_layout)
+ refresh_extra_controls(mode,{})
  win.update_idletasks()
  fit_menu()
  win.protocol('WM_DELETE_WINDOW',close_menu)
- win.bind('<Escape>',lambda _:close_menu())
+ def escape_panel(event):
+  if settings_host is not None:return settings_host._settings_stack.escape(event)
+  if close_console_drawer(return_focus=True):return 'break'
+  close_menu()
+ win.bind('<Escape>',escape_panel)
  win.update_idletasks()
  theme.dark_titlebar(win)
  if selftest:
   assert win.title()=='Ally Companion Beta' and heading.cget('text').strip()=='Mode'
-  assert list(tiles)==list(MODES) and len(buttons)==14 and all(icons.values()) and heading.cget('image')
+  assert list(tiles)==list(MODES) and len(buttons)==16 and all(icons.values()) and heading.cget('image')
   fake={'panel':{'tech':11,'name':'Panel'},'tv':{'tech':5,'name':'TV'}}
   for test_mode,wanted in [('Handheld',(resolution,)),('PC',(save,panel_button,resolution)),('TV',(panel_button,resolution)),('Console',(panel_button,resolution))]:
    refresh_extra_controls(test_mode,fake)
    assert tuple(widget for widget in (save,panel_button,resolution) if widget.winfo_manager()=='pack')==wanted
+  saved_vr=vr_enabled
+  assert not saved_vr or mode_apps.vr_enabled()
+  for requested_vr in (False,True):
+   vr_enabled=requested_vr
+   for test_mode in MODES:
+    refresh_extra_controls(test_mode,fake)
+    assert all((w.winfo_manager()=='grid')==requested_vr for w in (vr_button,vr_check))
+  vr_enabled=saved_vr
   refresh_extra_controls('Console',fake,duplicated=True)
   assert projection_button.winfo_manager()=='pack' and projection_button.cget('text')=='Extend displays'
   assert resolution.winfo_manager()=='pack' and not panel_button.winfo_manager()
   refresh_extra_controls('Console',fake)
   assert projection_button.winfo_manager()=='pack' and projection_button.cget('text')=='Duplicate displays'
+  refresh_extra_controls('TV',fake,duplicated=True)
+  assert projection_button.cget('text')=='Extend displays' and panel_button.cget('state')=='disabled'
+  refresh_extra_controls('TV',fake)
+  assert projection_button.winfo_manager()=='pack' and projection_button.cget('text')=='Duplicate displays'
+  assert panel_button.cget('state')=='normal' and not save.winfo_manager()
   assert settings_button.pack_info()['side']=='right'
+  assert undo_button.grid_info()['column']==0 and ready_button.grid_info()['column']==1
   assert [next(w for w in section.winfo_children() if hasattr(w,'section_icon_key')).section_icon_key
           for section in (controls,audio_controls,pad_controls)]==['display','audio','gamepad']
   from unittest.mock import patch
@@ -1635,14 +2363,77 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    finally:g.DeleteObject(region)
    style=displays.u.GetWindowLongW(hwnd,-16)
    assert not (style & 0x00030000) and style & 0x00080000,hex(style)
-   assert win.winfo_width()==theme.WIDTH and win.winfo_height()==min(max(320,shell.winfo_reqheight()+5),displays.menu_client_height(hwnd) or 100000),win.geometry()
+   assert win.winfo_width()==theme.WIDTH and win.winfo_height()==theme.panel_height(win,preferred_menu_height()),win.geometry()
   finally:
    win.withdraw()
    cancel_reflow()
+  if mode_apps.console_alternate_paths():
+   assert console_arrow.master is tiles['Console']
+   assert console_arrow.winfo_manager()=='place' and int(console_arrow.place_info()['width'])==48
   paint_selection('Console')
   assert tiles['Console'].outline.itemcget(tiles['Console'].shape,'outline')==selected
   assert theme.ModeTile.path(170,50)[:4]==(16,1,153,1)
   assert settings_button.cget('bg')==settings_button.cget('activebackground')==theme.BG
+  # Simulate a short, high-scaling work area without changing any Windows displays.
+  from unittest.mock import patch as size_patch
+  was_hidden=not win.winfo_viewable()
+  if was_hidden:win.deiconify();win.update()
+  with size_patch.object(displays,'menu_client_height',return_value=360):
+   fit_menu();win.update();scroll_metrics();win.update()
+   assert win.winfo_height()==360,win.geometry()
+   from tempfile import TemporaryDirectory
+   with TemporaryDirectory() as tmp:
+    fake_launchers=[type(ROOT)(tmp)/f'Launcher{i+1}.exe' for i in range(4)]
+    for path in fake_launchers:path.touch()
+    with size_patch.object(mode_apps,'console_alternate_paths',return_value=fake_launchers):
+     refresh_console_arrow();win.update()
+     assert console_arrow.winfo_width()>=48 and console_arrow.winfo_height()>=40
+     layout=(win.geometry(),shell.winfo_reqheight(),audio_controls.winfo_rooty(),footer.winfo_rooty())
+     console_arrow.invoke();win.update()
+     pane=console_drawer
+     assert pane is not None and pane.winfo_toplevel()==win and pane.winfo_manager()=='place'
+     assert win.grab_current() is pane
+     assert (win.geometry(),shell.winfo_reqheight(),audio_controls.winfo_rooty(),footer.winfo_rooty())==layout
+     assert pane.winfo_rooty()>=win.winfo_rooty()
+     assert pane.winfo_rooty()+pane.winfo_height()<=win.winfo_rooty()+win.winfo_height()
+     row=next(w for w in pane.winfo_children() if any(isinstance(c,tk.Button) and c.cget('text')=='Launcher1 this time' for c in w.winfo_children()))
+     play=next(c for c in row.winfo_children() if isinstance(c,tk.Button))
+     assert play.winfo_height()>=44
+     next_button=next(c for r in pane.winfo_children() for c in r.winfo_children()
+                      if isinstance(c,tk.Button) and c.cget('text')=='Next')
+     next_button.invoke();win.update()
+     assert (win.geometry(),shell.winfo_reqheight(),audio_controls.winfo_rooty(),footer.winfo_rooty())==layout
+     escape_panel(None);win.update()
+     assert console_drawer is None and not pane.winfo_exists() and win.grab_current() is None
+     console_arrow.invoke();win.update()
+     console_drawer.event_generate('<ButtonPress-1>',rootx=win.winfo_rootx(),rooty=win.winfo_rooty())
+     win.update()
+     assert console_drawer is None
+    refresh_console_arrow()
+   body.yview_moveto(0);win.update_idletasks()
+   assert scroll.winfo_manager()=='pack' and body.yview()[1]<1,(scroll.winfo_manager(),body.yview(),shell.winfo_reqheight(),body.winfo_height(),body.cget('scrollregion'))
+   assert update_button.winfo_ismapped()
+   assert update_button.winfo_rooty()+update_button.winfo_height()<=win.winfo_rooty()+win.winfo_height()
+   previous_status=status.get()
+   for available in (False,True):
+    paint_update_badge(available)
+    status.set('Built-in gamepad off. Open your game after switching.')
+    win.update()
+    assert int(label.grid_info()['columnspan'])==3
+    for widget in (label,project_link,update_button):
+     assert widget.winfo_ismapped()
+     assert widget.winfo_height()>=widget.winfo_reqheight()
+     assert widget.winfo_rooty()+widget.winfo_height()<=win.winfo_rooty()+win.winfo_height()
+   status.set('Ready.');paint_update_badge(False);win.update()
+   assert int(label.grid_info()['columnspan'])==1
+   status.set(previous_status);win.update()
+   body.yview_moveto(1);win.update_idletasks()
+   assert body.yview()[1]>=0.99
+  with size_patch.object(displays,'menu_client_height',return_value=1200):
+   fit_menu();win.update();scroll_metrics();win.update()
+   assert win.winfo_height()==preferred_menu_height()
+   assert not scroll.winfo_manager() and body.yview()[0]==0
+  if was_hidden:win.withdraw();win.update_idletasks()
   assert settings_button.cget('highlightbackground')==theme.BG
   assert not settings_button.bind('<Configure>')
   assert update_button.bind('<Configure>') and audio_dropdown.bind('<Configure>')
@@ -1656,47 +2447,112 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    assert dialog.title()==title and dialog.cget('bg')==theme.BG
    if title=='Companion settings':
     assert not any(isinstance(c,tk.Button) and c.cget('text') in ('Save','Done') for c in dialog.winfo_children())
-    checks=[c for c in dialog.winfo_children() if isinstance(c,tk.Checkbutton)]
+    stack=dialog._settings_stack
+    def descendants(parent):
+     for c in parent.winfo_children():
+      yield c
+      yield from descendants(c)
+    checks=[c for c in descendants(stack.body) if isinstance(c,tk.Checkbutton)]
     if test_settings:
      checks[0].invoke()
      assert optional_json(PREFERENCES)['theme']==theme.SCHEME
      checks[0].invoke()
      assert optional_json(PREFERENCES)['theme']==theme.SCHEME
-    expected=['Use dark appearance','Show Windows tray icon','Start with Windows']
+    expected=['Use dark appearance','Show tooltips','Show Windows tray icon','Start with Windows']
     if updater.configured():expected.append('Include beta updates')
-    expected.append('Auto-switch between PC and Handheld (ex: KVM Switch)')
+    expected.extend(['Auto-mode switch (ex: KVM switch)','Enable VR tools'])
     assert [c.cget('text').strip() for c in checks]==expected
+    if title=='Companion settings':
+     before=mode_apps.vr_enabled()
+     with patch.object(mode_apps,'choose_vr_setup',return_value=list(mode_apps.VR_DEFAULTS)):
+      checks[-1].invoke()
+     assert mode_apps.vr_enabled()!=before
+     assert any(isinstance(c,tk.Button) and c.cget('text')=='VR startup apps...' and bool(c.winfo_manager())== (not before) for c in descendants(stack.groups['Devices']))
+     checks[-1].invoke()
+     assert mode_apps.vr_enabled()==before
     assert all(c.cget('image') and c.cget('selectimage') for c in checks)
     for checkbox in checks:
-     if checkbox.cget('text').strip() in ('Include beta updates','Auto-switch between PC and Handheld (ex: KVM Switch)'):
+     if checkbox.cget('text').strip() in ('Include beta updates','Auto-mode switch (ex: KVM switch)'):
       assert checkbox.bind('<Enter>') and checkbox.bind('<Leave>')
-    if test_settings and checks[2].cget('state')=='normal':
-     vars_=[c.cget('variable') for c in checks]
-     if int(dialog.getvar(vars_[2])):checks[2].invoke()
-     if int(dialog.getvar(vars_[1])):checks[1].invoke()
-     checks[2].invoke()
-     assert int(dialog.getvar(vars_[1]))==1
-     checks[1].invoke()
-     assert int(dialog.getvar(vars_[2]))==0
-    widgets=[c for row in dialog.winfo_children() for c in row.winfo_children() if isinstance(c,tk.Button)]
+    if test_settings and checks[3].cget('state')=='normal':
+     startup_control,tray_control=checks[3],checks[2]
+     startup_var,tray_var=(c.cget('variable') for c in (startup_control,tray_control))
+     if int(dialog.getvar(startup_var)):startup_control.invoke()
+     if int(dialog.getvar(tray_var)):tray_control.invoke()
+     startup_control.invoke()
+     assert int(dialog.getvar(tray_var))==1
+     tray_control.invoke()
+     assert int(dialog.getvar(startup_var))==0
+    widgets=[c for c in descendants(stack.body) if isinstance(c,tk.Button)]
+    arrow_settings=next(c for c in widgets if c.cget('text')=='Console arrow (alt. launcher setups)')
+    tooltip_toggle=checks[1]
+    assert arrow_settings.bind('<Enter>') and arrow_settings.bind('<FocusIn>')
+    tooltip_original=win._companion_tooltips_enabled
+    if not tooltip_original:tooltip_toggle.invoke()
+    was_visible=win.winfo_viewable()
+    if not was_visible:win.deiconify()
+    stack.select('Launchers');win.update()
+    def wait_for_tip():
+     done=tk.BooleanVar(win)
+     win.after(650,lambda:done.set(True))
+     win.wait_variable(done)
+    arrow_settings.event_generate('<Enter>')
+    wait_for_tip()
+    assert any(isinstance(w,tk.Toplevel) for w in arrow_settings.winfo_children())
+    tooltip_toggle.invoke()
+    assert optional_json(PREFERENCES)['tooltips'] is False
+    assert not any(isinstance(w,tk.Toplevel) for w in arrow_settings.winfo_children())
+    arrow_settings.event_generate('<Enter>')
+    wait_for_tip()
+    assert not any(isinstance(w,tk.Toplevel) for w in arrow_settings.winfo_children())
+    if tooltip_original:tooltip_toggle.invoke()
+    assert optional_json(PREFERENCES)['tooltips'] is tooltip_original
+    stack.select('General');win.update()
+    about=next(c for c in widgets if c.cget('text')=='About Ally Companion')
+    with patch.object(displays,'menu_client_height',return_value=360):
+     about.invoke();win.update()
+     page=stack.pages[-1]
+     assert page.title()=='About Ally Companion' and page.winfo_toplevel()==win
+     assert all(int(c.cget('font').split()[-1])>=11 for c in page.winfo_children()
+                if isinstance(c,tk.Label) and not c.cget('font').endswith('bold'))
+     assert stack.scroll.winfo_manager()=='pack'
+     stack.canvas.yview_moveto(1);win.update()
+     assert stack.canvas.yview()[1]>=.99
+     assert page.winfo_children()[-1].cget('text')=='View project on GitHub'
+     page.destroy()
+    if not was_visible:win.withdraw()
     assert any(c.cget('text')=='Startup apps...' for c in widgets)
     assert any(c.cget('text').startswith('Display auto-switch:') for c in widgets)
     for prefix,child_title in [('Startup apps','Optional app launch'),('Display auto-switch','Display auto-switch')]:
      next(c for c in widgets if c.cget('text').startswith(prefix)).invoke()
-     child=next(c for c in dialog.winfo_children() if isinstance(c,tk.Toplevel))
-     assert child.title()==child_title and dialog.grab_current()==child
+     child=stack.pages[-1]
+     assert child.title()==child_title and dialog.grab_current() in (None,win)
+     assert child.winfo_toplevel()==win
+     assert not panel.winfo_manager()
      child.destroy()
      dialog.update_idletasks()
-     if dialog.winfo_viewable():assert dialog.grab_current()==dialog
-   if test_settings and title=='Display auto-switch':
+     if dialog.winfo_viewable():assert dialog.grab_current()==win
+   if (test_settings or test_display_auto) and title=='Display auto-switch':
     tv=next(c for row in dialog.winfo_children() for c in row.winfo_children()
             if isinstance(c,tk.Button) and c.cget('text')=='TV Mode')
     tv.invoke()
     assert optional_json(AUTO)['mode']=='TV'
+    from unittest.mock import patch
+    test_display=dict(name='Sample HDTV',tech=5,connector=1,key='sample')
+    remember={c.cget('text'):c for row in dialog.winfo_children() for c in row.winfo_children()
+              if isinstance(c,tk.Button) and c.cget('text').startswith('Remember for ')}
+    with patch.object(displays,'wired_candidates',return_value=[test_display]),patch(__name__+'.display_picker',return_value='sample'):
+     remember['Remember for TV'].invoke()
+     remember['Remember for Console'].invoke()
+    assert optional_json(AUTO)['routes']=={'TV':{'sample':'Sample HDTV'},'Console':{'sample':'Sample HDTV'}}
+    row=next(row for row in dialog.winfo_children() if any(isinstance(c,tk.Listbox) for c in row.winfo_children()))
+    next(c for c in row.winfo_children() if isinstance(c,tk.Listbox)).selection_set(0)
+    next(c for c in row.winfo_children() if isinstance(c,tk.Button) and c.cget('text')=='Forget').invoke()
+    assert optional_json(AUTO)['routes']=={'TV':{},'Console':{'sample':'Sample HDTV'}}
     win.tk.call(dialog.protocol('WM_DELETE_WINDOW'))
     assert not dialog.winfo_exists() and optional_json(AUTO)['mode']=='TV'
     continue
-   assert int(dialog.geometry().split('x')[0])<=theme.WIDTH+16,dialog.geometry()
+   assert int(dialog.geometry().split('x')[0])<=(465 if title=='Companion settings' else theme.WIDTH+16),dialog.geometry()
    dialog.destroy()
   assert display_picker(win,[dict(name='Test monitor',tech=10,connector=1,key='dp'),
                              dict(name='Test TV',tech=5,connector=2,key='hdmi')],test=True)=='hdmi'
@@ -1770,8 +2626,10 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
     assert buttons[i].cget('bg')==mode_hints[name].cget('bg')==fill
     assert buttons[i].cget('activebackground')==hover
     assert buttons[i].cget('fg')==buttons[i].cget('activeforeground')==theme.FG
-   assert footer.pack_info()['side']=='bottom' and update_button.winfo_manager()=='pack'
-   assert project_link.cget('text')=='Beta '+updater.VERSION and project_link in footer.pack_slaves()
+   assert footer.pack_info()['side']=='bottom' and update_button.winfo_manager()=='grid'
+   assert label.master==footer and project_link.grid_info()['row']==update_button.grid_info()['row']==1
+   assert [w.grid_info()['column'] for w in (label,project_link,update_button)]==[0,1,2]
+   assert project_link.cget('text')=='Beta '+updater.VERSION and project_link in footer.grid_slaves()
    import webbrowser
    from unittest.mock import patch
    with patch.object(webbrowser,'open',return_value=True) as browser:
@@ -1789,22 +2647,33 @@ def app(selftest=False, toggle_poll=None, start_hidden=False, test_settings=Fals
    assert tiles['PC'].outline.itemcget(tiles['PC'].shape,'outline')==theme.RED
    assert tiles['PC'].outline.itemcget(tiles['PC'].shape,'fill')==theme.mode_colors('PC')[0]
    dialog=edit_settings();assert dialog.cget('bg')==theme.BG
-   text_items=[child.cget('text') for child in dialog.winfo_children() if 'text' in child.keys()]
-   desk_check=next(c for c in dialog.winfo_children() if isinstance(c,tk.Checkbutton) and c.cget('text').strip()=='Auto-switch between PC and Handheld (ex: KVM Switch)')
+   widgets=list(descendants(dialog._settings_stack.body))
+   text_items=[child.cget('text') for child in widgets if 'text' in child.keys()]
+   desk_check=next(c for c in widgets if isinstance(c,tk.Checkbutton) and c.cget('text').strip()=='Auto-mode switch (ex: KVM switch)')
    assert bool(int(dialog.getvar(desk_check.cget('variable'))))==(preferences.get('desk_auto',True) is True)
-   assert 'First-time setup...' in text_items and not any('Standalone' in x for x in text_items)
-   assert any(c.cget('text')==('G-Helper Users' if ghelper_detected() else 'Pairs best with G-Helper') for row in dialog.winfo_children() for c in row.winfo_children() if 'text' in c.keys())
+   labels=[c.cget('text') for c in widgets if 'text' in c.keys()]
+   assert 'First-time setup...' in labels and 'Console arrow (alt. launcher setups)' in labels and not any('Standalone' in x for x in text_items)
+   assert any(c.cget('text')==('G-Helper Users' if ghelper_detected() else 'Pairs best with G-Helper') for c in widgets if 'text' in c.keys())
    dialog.destroy()
    apps_dialog=show_settings(win,MODES);assert apps_dialog.cget('bg')==theme.BG;apps_dialog.destroy()
   assert all(native_handles) and native_handles[0]!=native_handles[1],native_handles
   win.destroy();print('Verified live Day/Dark repaint, compact tiles and tray settings');return
- if not start_hidden:show_compact_menu()
+ if not start_hidden:open_from_tray()
  if not start_hidden and not SETUP.is_file():win.after(250,lambda:setup.open_setup(win,SETUP,PROFILE) if not win.grab_current() else None)
  try:
   if preferences.get('tray') is True:set_tray(True)
  except Exception as ex:
   if start_hidden:win.destroy();return
   status.set('Tray icon unavailable: '+str(ex))
+ def watch_vr_end():
+  try:message=vr_events.get_nowait()
+  except queue.Empty:pass
+  else:
+   status.set(message);fit_menu()
+   if tray is None and not win.winfo_viewable():
+    quit_menu();return
+  win.after(650,watch_vr_end)
+ win.after(650,watch_vr_end)
  win.after(100,check)
  win.after(950,watch_tv)
  win.after(950,watch_desk)
@@ -1927,6 +2796,15 @@ if __name__=='__main__':
   except Exception as ex:print('Unavailable: '+str(ex));sys.exit(2)
  elif len(sys.argv)==2 and sys.argv[1]=='CheckPanel':
   print(panel_toggle(True))
+ elif len(sys.argv)==2 and sys.argv[1]=='VerifyBundle':
+  # Installer and updater health checks must never persist test settings.
+  win=tk.Tk();win.withdraw()
+  try:
+   assert updater.configured() and updater.version(updater.VERSION)
+   assert theme.LoadingScreens.appearance(theme.LoadingScreens.options({}),theme.LoadingScreens.FALLBACK,HERE)[0].is_file()
+   theme.settings_gear(tk.Button(win),24)
+   win.update_idletasks()
+  finally:win.destroy()
  elif len(sys.argv)==2 and sys.argv[1]=='TestGui':app(True)
  elif len(sys.argv)==2 and sys.argv[1]=='Inspect':
   print('Use Console Readiness Check for connected-device status.')
