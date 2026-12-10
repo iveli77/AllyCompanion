@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Ally Companion Beta")]
 [assembly: System.Reflection.AssemblyProduct("Ally Companion Beta")]
@@ -8,6 +9,16 @@ internal static class Launcher {
  [STAThread] static int Main(string[] args) {
   bool test=args.Length>0&&args[0]=="--check";
   try {
+   // Warm launch: signal the resident panel without starting Python again.
+   if(args.Length==0) {
+    try {
+     using(var toggle=EventWaitHandle.OpenExisting(@"Local\AllyCompanion.Beta.MenuToggle")) {
+      if(toggle.Set())return 0;
+     }
+    } catch(WaitHandleCannotBeOpenedException) {
+    } catch(UnauthorizedAccessException) {
+    }
+   }
    string root=AppDomain.CurrentDomain.BaseDirectory;
    if(args.Length==1&&(args[0]=="--ghelper-setup"||args[0]=="--ghelper-restore")){
     Installer.RunSettingsGHelperSetup(root,args[0]=="--ghelper-restore");
@@ -15,7 +26,7 @@ internal static class Launcher {
    }
    bool tray=args.Length==1&&args[0]=="--tray";
    bool mode=args.Length==2&&args[0]=="--mode";
-   string tail=test?" TestGui":tray?" TrayStartup":"";
+   string tail=test?" VerifyBundle":tray?" TrayStartup":"";
    if(mode) {
     if(Array.IndexOf(new[]{"Handheld","PC","Console","TV"},args[1])<0)throw new ArgumentException("Unknown mode.");
     tail=" Apply "+args[1];

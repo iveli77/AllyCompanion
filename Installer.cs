@@ -12,17 +12,17 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 #if !COMPANION_LAUNCHER
-[assembly: AssemblyTitle("Ally Companion Beta 0.9.1 Setup")]
+[assembly: AssemblyTitle("Ally Companion Beta 0.9.2 Setup")]
 [assembly: AssemblyProduct("Ally Companion Beta")]
-[assembly: AssemblyVersion("0.9.1.0")]
+[assembly: AssemblyVersion("0.9.2.0")]
 #endif
 internal static class Installer {
- const string AppName="Ally Companion Beta", Ver="0.9.1", Marker=".ally-beta-install";
+ const string AppName="Ally Companion Beta", Ver="0.9.2", Marker=".ally-beta-install";
  const string Launcher="Ally Companion.exe", Uninstaller="Uninstall Ally Companion Beta.exe";
  const string AppData="Ally Modes", BackupName="Ally Companion Beta Settings";
  const string RegistryPath=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\AllyCompanionBeta";
  const string Warning="Beta: tested only on the original ASUS ROG Ally Z1 Extreme (RC71L). Other devices are untested. Use at your own risk.";
- static readonly string[] Preferences={"Desk layout.json","Setup.json","Screen positions.json","Auto switch.json","Companion settings.json","Optional apps.json"};
+ static readonly string[] Preferences={"Desk layout.json","Setup.json","Screen positions.json","Auto switch.json","Companion settings.json","Optional apps.json","VR preferences.json","VR startup apps.json"};
  static string Local {get{return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);}}
  static string TempRoot {get{return Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar);}}
  static bool Equal(string a,string b){return String.Equals(Path.GetFullPath(a),Path.GetFullPath(b),StringComparison.OrdinalIgnoreCase);}

@@ -6,6 +6,6 @@ Run the installer with `--self-test "<python.exe>"` to test the packaged build i
 
 ## GitHub release
 
-Commit only the Source contents. On the release for the matching `vX.Y.Z` tag, attach **Ally Companion Beta Setup.exe**, **SHA256.txt**, and **Ally-Companion-Windows-update.zip**. GitHub must record the update ZIP with a SHA-256 asset digest. Keep beta releases marked **Pre-release**. Drafts are ignored. Do not substitute GitHub's automatic source ZIP for the update asset.
+Commit only clean Source contents. Never include settings from an installed app, personal shortcuts, drive-aware playlist data, local test folders, or backups. User choices remain in the local install and are preserved during upgrades, not distributed in the installer or updater. On the release for the matching `vX.Y.Z` tag, attach **Ally Companion Beta Setup.exe**, **SHA256.txt**, and **Ally-Companion-Windows-update.zip**. GitHub must record the update ZIP with a SHA-256 asset digest. Keep beta releases marked **Pre-release**. Drafts are ignored. Do not substitute GitHub's automatic source ZIP for the update asset.
 
 The update ZIP contains a root manifest with the exact release version and only allowlisted application files. Build.ps1 validates it with the actual updater. Checksum verification provisions integrity from the pinned official GitHub release; it is not an Authenticode signature.
