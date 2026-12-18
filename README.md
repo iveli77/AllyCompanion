@@ -1,4 +1,4 @@
-# Ally Companion 0.9.2 Beta
+# Ally Companion 0.9.3 Beta
 
 Ally Companion is a Windows utility for switching an ASUS ROG Ally between Handheld, PC, Console, and TV setups. It can restore displays, audio, and controller settings without opening several Windows menus. It pairs well with [G-Helper](https://github.com/seerge/g-helper/releases/latest), but G-Helper is optional.
 
@@ -6,7 +6,7 @@ Ally Companion is a Windows utility for switching an ASUS ROG Ally between Handh
 
 ## Install or update
 
-- **Already on 0.9.1?** In Ally Companion, go to **Settings → General**, enable **Include beta updates**, then return to the main panel and choose **Update → Install & restart**. Review the release before installing. The updater verifies the GitHub asset's SHA-256 digest and keeps your preferences. Nothing installs automatically.
+- **Already on 0.9.1 or 0.9.2?** In Ally Companion, go to **Settings → General**, enable **Include beta updates**, then return to the main panel and choose **Update → Install & restart**. Review the release before installing. The updater verifies the GitHub asset's SHA-256 digest and keeps your preferences. Nothing installs automatically.
 - **New install or coming from 0.9.0?** Download **Ally Companion Beta Setup.exe** from Releases, not the GitHub source ZIP. The unsigned installer requires 64-bit [Python 3.11 or newer](https://www.python.org/downloads/windows/) with Tcl/Tk. **SHA256.txt** lists hashes for both downloads.
 
 ## Set up your modes

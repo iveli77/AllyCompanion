@@ -1,11 +1,14 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Ally Companion Beta")]
 [assembly: System.Reflection.AssemblyProduct("Ally Companion Beta")]
 internal static class Launcher {
+ [DllImport("user32.dll")]
+ static extern bool AllowSetForegroundWindow(int processId);
  [STAThread] static int Main(string[] args) {
   bool test=args.Length>0&&args[0]=="--check";
   try {
@@ -39,7 +42,12 @@ internal static class Launcher {
    using(var child=Process.Start(new ProcessStartInfo(p,"-E -s -B "+PythonRuntime.Q(script)+tail){
     WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true
    })) {
-    if(!test)return 0;
+    if(!test) {
+     // Windows grants activation to the process started by the hotkey.
+     // Pass it to the actual window owner before this launcher exits.
+     if(args.Length==0) AllowSetForegroundWindow(child.Id);
+     return 0;
+    }
     if(!child.WaitForExit(25000)){child.Kill();return 2;}
     return child.ExitCode;
    }

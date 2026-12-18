@@ -6,7 +6,7 @@ $build=Join-Path $base 'Build'
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $launch=Join-Path $build 'Ally Companion.exe'
-$icon=Join-Path $src 'Ally Modes\Icons\Companion Tray Dark.ico'
+$icon=Join-Path $src 'Ally Modes\Icons\Ally Companion App.ico'
 $runtime=Join-Path $src 'PythonRuntime.cs'
 & $csc /nologo /platform:x64 /target:winexe /main:Launcher /define:COMPANION_LAUNCHER /reference:System.IO.Compression.dll /reference:System.Drawing.dll "/win32icon:$icon" "/out:$launch" $runtime (Join-Path $src 'Launcher.cs') (Join-Path $src 'Installer.cs')
 if ($LASTEXITCODE -ne 0) {throw 'Launcher compilation failed'}

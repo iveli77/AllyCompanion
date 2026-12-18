@@ -12,12 +12,12 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 #if !COMPANION_LAUNCHER
-[assembly: AssemblyTitle("Ally Companion Beta 0.9.2 Setup")]
+[assembly: AssemblyTitle("Ally Companion Beta 0.9.3 Setup")]
 [assembly: AssemblyProduct("Ally Companion Beta")]
-[assembly: AssemblyVersion("0.9.2.0")]
+[assembly: AssemblyVersion("0.9.3.0")]
 #endif
 internal static class Installer {
- const string AppName="Ally Companion Beta", Ver="0.9.2", Marker=".ally-beta-install";
+ const string AppName="Ally Companion Beta", Ver="0.9.3", Marker=".ally-beta-install";
  const string Launcher="Ally Companion.exe", Uninstaller="Uninstall Ally Companion Beta.exe";
  const string AppData="Ally Modes", BackupName="Ally Companion Beta Settings";
  const string RegistryPath=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\AllyCompanionBeta";
