@@ -12,6 +12,7 @@ import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import companion_ui as theme
+import audio_modes as audio
 
 CONFIG = pathlib.Path(__file__).with_name('Optional apps.json')
 EXTENSIONS = {'.exe', '.lnk'}
@@ -253,6 +254,7 @@ def playnite_fullscreen():
 
 
 CONSOLE_ARROW_KEY='_console_alternate'
+TV_ARROW_KEY='_tv_alternate'
 
 
 def _console_choices(value):
@@ -276,14 +278,67 @@ def _console_option(value):
     return playnite_fullscreen() if value=='@playnite' else _app_path(value)
 
 
-def console_alternate_paths():
-    try:values=_console_choices(_read().get(CONSOLE_ARROW_KEY))
+def _alternate_paths(key):
+    try:values=_console_choices(_read().get(key))
     except (OSError,ValueError):return []
     return [p for v in values if (p:=_console_option(v)) is not None]
 
 
+def console_alternate_paths():
+    return _alternate_paths(CONSOLE_ARROW_KEY)
+
+
+def tv_alternate_paths():
+    return _alternate_paths(TV_ARROW_KEY)
+
+
+def tv_once_target(selected):
+    exe=_app_path(selected)
+    if exe not in tv_alternate_paths() or not exe.is_file():
+        raise FileNotFoundError('Alternate app not found. Choose an app in Settings > Launchers > TV arrow (alt. launcher setups).')
+    return exe
+
+
 def console_alternate_name(path):
     return 'Playnite' if path.name.casefold()=='playnite.fullscreenapp.exe' else path.stem
+
+
+def configured_launcher_candidates(config=None):
+    # Keep the exact executable or shortcut path used by the launcher.
+    if config is None:
+        try:config=_read()
+        except (OSError,ValueError):return []
+    paths={}
+    def remember(value,origin):
+        try:
+            path=_console_option(value)
+            if path is not None and path.is_file():
+                paths.setdefault(theme.LoadingScreens.key(path),(path,origin))
+        except (OSError,TypeError,ValueError):
+            pass
+    def startup(mode):
+        entry=config.get(mode,{})
+        values=entry.get('apps') if isinstance(entry,dict) else None
+        if isinstance(values,list):
+            for value in values:remember(value,mode+' startup')
+    startup('Console')
+    for value in _console_choices(config.get(CONSOLE_ARROW_KEY)):
+        remember(value,'Console arrow')
+    for mode in ('Handheld','PC','TV'):startup(mode)
+    return list(paths.values())
+
+
+def suggested_loading_launcher(candidates,screen):
+    # Preselect a single match without saving or changing any mapping.
+    def identity(value):
+        return ''.join(ch for ch in value.casefold() if ch.isalnum())
+    expected=identity(screen)
+    matches=[i for i,(path,_) in enumerate(candidates)
+             if expected and (identity(console_alternate_name(path))==expected or
+                 (expected in ('bigbox','playnite') and identity(path.stem).startswith(expected)))]
+    if len(matches)==1:return matches[0]
+    if not matches and len(candidates)==1 and expected not in ('bigbox','playnite'):return 0
+    return None
 
 
 def console_once_target(selected):
@@ -297,11 +352,14 @@ def console_once_target(selected):
     return exe
 
 
-def edit_console_arrow(parent,on_change):
-    dialog=theme.dialog_for(parent,'Console arrow')
-    try:values=_console_choices(_read().get(CONSOLE_ARROW_KEY))
+def edit_console_arrow(parent,on_change,*,mode='Console'):
+    if mode not in ('Console','TV'):raise ValueError('Unknown alternate launcher mode.')
+    title=mode+' arrow'
+    key=CONSOLE_ARROW_KEY if mode=='Console' else TV_ARROW_KEY
+    dialog=theme.dialog_for(parent,title)
+    try:values=_console_choices(_read().get(key))
     except (OSError,ValueError):values=[]
-    theme.label(dialog,'Pick one of these launchers from the Console arrow for a single session.',
+    theme.label(dialog,f'Pick one of these launchers from the {mode} arrow for a single session.',
                 muted=True,wraplength=315).pack(fill='x',pady=(0,8))
     area=tk.Frame(dialog,bg=theme.BG);area.pack(fill='x',pady=(0,6))
     listing=tk.Listbox(area,height=5,width=27,exportselection=False,font=(theme.FACE,12),
@@ -320,7 +378,7 @@ def edit_console_arrow(parent,on_change):
         remove.configure(state='normal' if i is not None else 'disabled')
         up.configure(state='normal' if i is not None and i>0 else 'disabled')
         down.configure(state='normal' if i is not None and i<len(values)-1 else 'disabled')
-        count.configure(text=f'{len(values)} alternative'+('s' if len(values)!=1 else '') if values else 'No alternatives. The Console arrow is hidden.')
+        count.configure(text=f'{len(values)} alternative'+('s' if len(values)!=1 else '') if values else f'No alternatives. The {mode} arrow is hidden.')
     def render(i=None):
         listing.delete(0,'end')
         for v in values:
@@ -335,10 +393,10 @@ def edit_console_arrow(parent,on_change):
         new=_console_choices(new)
         try:
             data=_read()
-            data[CONSOLE_ARROW_KEY]=new
+            data[key]=new
             _save(data)
         except (OSError,ValueError) as ex:
-            messagebox.showerror('Console arrow','Could not save this change: '+str(ex),parent=dialog)
+            messagebox.showerror(title,'Could not save this change: '+str(ex),parent=dialog)
             return
         values[:]=new
         render(index)
@@ -346,18 +404,18 @@ def edit_console_arrow(parent,on_change):
     def add_value(value):
         new=_console_choices([*values,value])
         if len(new)==len(values):
-            messagebox.showinfo('Console arrow','That app is already on the list.',parent=dialog)
+            messagebox.showinfo(title,'That app is already on the list.',parent=dialog)
             return
         commit(new,len(new)-1)
     def choose():
-        selected=filedialog.askopenfilename(parent=dialog,title='Add an alternate Console launcher',
+        selected=filedialog.askopenfilename(parent=dialog,title=f'Add an alternate {mode} launcher',
                     filetypes=[('Windows apps and shortcuts','*.exe *.lnk')])
         if not selected:return
         try:
             path=_app_path(selected)
             if not path.is_file():raise FileNotFoundError('That file could not be found.')
         except (OSError,ValueError) as ex:
-            messagebox.showerror('Console arrow',str(ex),parent=dialog);return
+            messagebox.showerror(title,str(ex),parent=dialog);return
         add_value(str(path))
     def delete():
         i=picked()
@@ -428,6 +486,16 @@ def ready_launcher_window(targets,screen):
                 if width>=min(360,(right-left)//3) and height>=min(220,(bottom-top)//3):return hwnd
         finally:_close(h)
     return None
+
+
+def launcher_fills_screen(hwnd,screen):
+    """Only crossfade over a launcher occupying the whole target display."""
+    if not hwnd or not _bind(_u,'IsWindowVisible',w.BOOL,w.HWND)(hwnd):return False
+    if _bind(_u,'IsIconic',w.BOOL,w.HWND)(hwnd):return False
+    rect=w.RECT()
+    if not _bind(_u,'GetWindowRect',w.BOOL,w.HWND,c.POINTER(w.RECT))(hwnd,c.byref(rect)):return False
+    left,top,right,bottom=screen
+    return rect.left<=left and rect.top<=top and rect.right>=right and rect.bottom>=bottom
 
 
 def launch_for(mode, *, once=None, before_launch=None):
@@ -635,6 +703,7 @@ VR_META = '@meta'
 VR_BUILTINS = (*VR_DEFAULTS, VR_META)
 META_PROCESSES = {'oculusclient.exe', 'metaquestlink.exe'}
 VR_PREFERENCES = CONFIG.with_name('VR preferences.json')
+VR_STARTUP_SECONDS = 45
 
 def _vr_preferences():
     try:
@@ -814,6 +883,8 @@ def _quiet_steam(app, mode, arguments):
 
 def _minimize_vr_status():
     """Minimize only the ordinary status window, not sign-in or error dialogs."""
+    iconic=_bind(_u,'IsIconic',w.BOOL,w.HWND)
+    show=_bind(_u,'ShowWindowAsync',w.BOOL,w.HWND,c.c_int)
     title=_bind(_u,'GetWindowTextW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
     image=_bind(_k,'QueryFullProcessImageNameW',w.BOOL,w.HANDLE,w.DWORD,
                 w.LPWSTR,c.POINTER(w.DWORD))
@@ -841,14 +912,16 @@ def _minimize_vr_status():
     _enum(visit,0)
     # If the window is ambiguous, don't touch it.
     if len(targets)==1:
-        return bool(_post(targets[0],0x0112,0xF020,0))  # WM_SYSCOMMAND / SC_MINIMIZE
+        if iconic(targets[0]):return True
+        show(targets[0],7)  # SW_SHOWMINNOACTIVE; confirm on the next poll.
     return False
 
 
 def _watch_new_vr_status():
     import threading
     def watch():
-        for _ in range(44):
+        deadline=time.monotonic()+VR_STARTUP_SECONDS
+        while time.monotonic()<deadline:
             if _minimize_vr_status():
                 break
             time.sleep(.25)
@@ -973,19 +1046,51 @@ class VRSession:
         self.lock=threading.Lock()
         self.done=done
         self.active=False
+        self._stop=threading.Event()
+        self._audio_route=None
+        self._cleaning=False
+
+    @property
+    def unloading(self):
+        return self._cleaning or self._stop.is_set()
+
+    def request_unload(self):
+        if not self.active or self.unloading:return False
+        self._stop.set()
+        return True
 
     def prepare(self):
         with self.lock:
             if self.active:return 'VR session is already being watched.'
-            return prepare_vr(session=self)
+            if _vr_preferences().get('use_oculus_audio') is not True:
+                return prepare_vr(session=self)
+            try:route=audio.OculusVRAudio()
+            except (OSError,RuntimeError):
+                return prepare_vr(session=self)+' Could not read the current Windows audio settings.'
+            result=prepare_vr(session=self)
+            if not self.active:return result
+            try:route.apply()
+            except (OSError,RuntimeError) as exc:return result+' '+str(exc)
+            self._audio_route=route
+            return result+' Audio: Oculus Virtual Audio Device at 100%.'
 
     def watch(self,apps,initial,steam,begin,records,requested):
         import threading
+        self._stop.clear()
+        self._cleaning=False
         self.active=True
         def work():
             try:message=self._watch(apps,initial,steam,begin,records,requested)
             except Exception as exc:message='VR cleanup could not finish: '+str(exc)
-            finally:self.active=False
+            finally:
+                with self.lock:
+                    if self._audio_route is not None:
+                        try:self._audio_route.restore()
+                        except (OSError,RuntimeError):message+=' Windows could not fully restore the previous audio settings.'
+                        finally:self._audio_route=None
+                    self.active=False
+                    self._cleaning=False
+                    self._stop.clear()
             self.done(message)
         threading.Thread(target=work,daemon=True,name='VR session cleanup').start()
 
@@ -997,31 +1102,62 @@ class VRSession:
         seen=set()
         owned={}
         start=time.monotonic()
+        close_steam_on_vr_exit=bool(steam and '@steamvr' in apps and _vr_preferences().get('close_steam_on_vr_exit') is True)
+        meta_name=next((pathlib.Path(r['path']).name.lower() for r in records
+                        if r.get('vr_token')==VR_META),None)
         try:
             while True:
                 try:tasks=_vr_tasks()
                 except (OSError,subprocess.SubprocessError):
+                    if self._stop.is_set():
+                        reason='VR unloaded'
+                        break
                     end.observe(True,None)
-                    time.sleep(2)
+                    self._stop.wait(2)
                     continue
                 names={name for name,_ in tasks}
                 signals=set()
                 if steam and any(v in VR_DEFAULTS for v in apps) and 'steam.exe' in names:signals.add('Steam')
                 if '@steamvr' in apps and 'vrserver.exe' in names:signals.add('SteamVR')
-                if VR_META in apps and META_PROCESSES.intersection(names):signals.add('Meta Quest Link')
+                if VR_META in apps and (META_PROCESSES.intersection(names) or (meta_name and meta_name in names)):
+                    signals.add('Meta Quest Link')
                 seen.update(signals)
-                if time.monotonic()-start<=30:
+                if close_steam_on_vr_exit and '@steam' not in owned:
+                    client=_runtime_record(tasks,steam,0)
+                    if client:owned['@steam']=client
+                if time.monotonic()-start<=VR_STARTUP_SECONDS+5:
                     for token,exe,name in [('@steam',steam,'steam.exe'),('@steamvr',server_exe,'vrserver.exe')]:
                         if token not in owned and token in requested and name not in initial:
                             record=_runtime_record(tasks,exe,begin)
                             if record:owned[token]=record
+                if self._stop.is_set():
+                    reason='VR unloaded'
+                    break
                 reason=end.observe(seen<=signals,headset.read() if 'SteamVR' in signals else None)
                 if reason:break
-                if not seen and time.monotonic()-start>=40:
-                    return 'No VR session detected. Startup apps were left open.'
-                time.sleep(2)
+                if records and not any(v in VR_BUILTINS for v in apps) and not any(_alive(r) for r in records):
+                    reason='VR apps closed'
+                    break
+                if any(v in VR_BUILTINS for v in apps) and not seen and not any(_alive(r) for r in records) and time.monotonic()-start>=VR_STARTUP_SECONDS+10:
+                    return 'No VR session detected.'
+                self._stop.wait(2)
         finally:headset.close()
 
+        self._cleaning=True
+        while True:
+            left=self._cleanup(owned,bin_dir,steam,records)
+            if not left:break
+            self._stop.clear()
+            self._cleaning=False
+            self.done('Still open: '+', '.join(left)+'. Select Unload VR to retry.')
+            self._stop.wait()
+            self._cleaning=True
+            reason='VR unloaded'
+        if reason=='VR unloaded' and not owned and not records:
+            reason='VR session ended. Apps already open were left running'
+        return (reason+'. '+_focus_vr_return()).strip()
+
+    def _cleanup(self,owned,bin_dir,steam,records):
         left=[]
         vr=owned.get('@steamvr')
         if vr and _alive(vr):
@@ -1034,7 +1170,10 @@ class VRSession:
         client=owned.get('@steam')
         if client and _alive(client):
             # Do not shut down Steam underneath a session we did not start or could not stop.
-            if 'vrserver.exe' in _vr_running():
+            runtime={'vrserver.exe','vrcompositor.exe','vrmonitor.exe'}
+            deadline=time.monotonic()+10
+            while runtime & _vr_running() and time.monotonic()<deadline:time.sleep(.25)
+            if runtime & _vr_running():
                 left.append('Steam')
             else:
                 with _identity(client) as h:
@@ -1045,8 +1184,7 @@ class VRSession:
         for record in reversed(records):
             try:_request_close([record],seconds=4)
             except (OSError,RuntimeError):left.append(record['name'])
-        if left:return reason+'. Still open: '+', '.join(left)+'.'
-        return (reason+'. '+_focus_vr_return()).strip()
+        return left
 
 
 def prepare_vr(*, read=vr_app_list, find_steam=_steam_exe, installed=_vr_installed, find_meta=_meta_exe,
@@ -1059,7 +1197,7 @@ def prepare_vr(*, read=vr_app_list, find_steam=_steam_exe, installed=_vr_install
         raise ValueError('Add an app under Settings → VR startup apps first.')
     steam=find_steam() if any(x in VR_DEFAULTS for x in apps) else None
     meta=find_meta() if VR_META in apps else None
-    initial=running() if any(x in VR_BUILTINS for x in apps) else set()
+    initial=running()
     missing=[]
     for v in apps:
         if v=='@steam' and 'steam.exe' not in initial and not steam:
@@ -1080,36 +1218,43 @@ def prepare_vr(*, read=vr_app_list, find_steam=_steam_exe, installed=_vr_install
         if 'steam.exe' not in initial and '@steam' not in requested:
             quiet_start(steam,'VR','-silent')
             requested.add('@steam')
-    for i,v in enumerate(apps):
-        if v=='@steam':
-            if tuple(apps[i+1:i+2])!=('@steamvr',) or 'vrserver.exe' in initial:
-                ensure_steam()
-        elif v=='@steamvr':
-            if 'vrserver.exe' not in initial:
-                quiet_start(steam,'VR','-silent -applaunch 250820')
-                requested.add('@steam')
-                if 'vrmonitor.exe' not in initial:quiet_status()
-                requested.add(v)
-        elif v==VR_META:
-            if not META_PROCESSES.intersection(initial):
-                record=start(meta,'VR')
+    try:
+        for i,v in enumerate(apps):
+            if v=='@steam':
+                if tuple(apps[i+1:i+2])!=('@steamvr',) or 'vrserver.exe' in initial:
+                    ensure_steam()
+            elif v=='@steamvr':
+                if 'vrserver.exe' not in initial:
+                    quiet_start(steam,'VR','-silent -applaunch 250820')
+                    requested.update(('@steam',v))
+                    if 'vrmonitor.exe' not in initial:quiet_status()
+            elif v==VR_META:
+                if not META_PROCESSES.intersection(initial) and meta.name.lower() not in initial:
+                    record=start(meta,'VR')
+                    if record:started.append(dict(record,vr_token=VR_META))
+            else:
+                path=_app_path(v)
+                if path.suffix.lower()=='.exe' and path.name.lower() in initial:
+                    continue
+                record=start(path,'VR')
+                # A returned record identifies only a new process, including for shortcuts.
                 if record:started.append(record)
-        else:
-            path=_app_path(v)
-            # An already running executable is never a cleanup candidate.
-            record=start(path,'VR')
-            if record and path.suffix.lower()=='.exe' and path.name.lower() not in initial:started.append(record)
-    if session and any(v in VR_BUILTINS for v in apps):
-        session.watch(apps,initial,steam,_stamp(stamp),started,requested)
+    finally:
+        if session and (started or requested or any(v in VR_BUILTINS for v in apps)):
+            session.watch(apps,initial,steam,_stamp(stamp),started,requested)
     if '@steamvr' in apps:
         if 'vrserver.exe' in initial:
             return 'SteamVR is running. Connect your headset using Steam Link.'
-        end=clock()+12
-        while clock()<end:
-            if 'vrserver.exe' in running():
+        end=clock()+VR_STARTUP_SECONDS
+        while True:
+            try:ready='vrserver.exe' in running()
+            except (OSError,subprocess.SubprocessError):ready=False
+            if ready:
                 return 'SteamVR is running. Connect your headset using Steam Link.'
-            sleep(.5)
-        return 'SteamVR was requested, but it has not reported ready. Check Steam for a prompt.'
+            left=end-clock()
+            if left<=0:break
+            sleep(min(.5,left))
+        return 'SteamVR is taking longer than expected. Check Steam for a prompt while it finishes starting.'
     if VR_META in apps:return 'Meta Quest Link is open or starting. Connect your headset with Quest Link or Air Link.'
     return 'VR startup steps started. Open your headset app when ready.'
 
@@ -1215,6 +1360,17 @@ def show_vr_settings(parent):
             set_return(str(path))
     theme.button(return_row,'Choose app...',choose_return,padx=5).pack(side='left',padx=3)
     theme.button(return_row,'Off',lambda:set_return(None),padx=5).pack(side='left')
+    close_steam=tk.BooleanVar(master=dialog,value=_vr_preferences().get('close_steam_on_vr_exit') is True)
+    def toggle_close_steam():
+        value=close_steam.get()
+        try:_save({**_vr_preferences(),'close_steam_on_vr_exit':value},VR_PREFERENCES)
+        except OSError as ex:
+            close_steam.set(not value)
+            messagebox.showerror('VR startup apps',str(ex),parent=dialog)
+    tk.Checkbutton(dialog,text='Quit Steam when SteamVR ends (even if Steam was already open)',
+                   variable=close_steam,command=toggle_close_steam,bg=theme.BG,fg=theme.FG,
+                   activebackground=theme.BG,activeforeground=theme.FG,selectcolor=theme.TILE,
+                   wraplength=315,justify='left',anchor='w').pack(fill='x',pady=(6,0))
     listing.bind('<<ListboxSelect>>',select)
     dialog.bind('<Escape>',lambda _:dialog.destroy())
     render()

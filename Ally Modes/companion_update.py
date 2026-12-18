@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 # Release builders must pin the exact owner/repo and set the shipped version.
 REPOSITORY = 'iveli77/AllyCompanion'
-VERSION = '0.9.2'
+VERSION = '0.9.3'
 ASSET = 'Ally-Companion-Windows-update.zip'
 APP = 'Ally Modes'
 LAUNCHER = 'Ally Companion.exe'

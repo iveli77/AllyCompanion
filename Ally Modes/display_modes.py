@@ -87,13 +87,43 @@ def choose_external(candidates,key=None,*,hdmi_only=False):
  if len(candidates)>1:raise DisplayChoiceRequired(candidates)
  return candidates[0]
 
+def _rebind_desk_paths(paths,modes,saved_devices,live_paths):
+ """Rebind volatile adapter IDs only for the exact desk and unchanged source/target IDs."""
+ if len(paths)!=len(saved_devices):return False
+ def adapter_id(value):return value.low,value.high
+ adapters={}
+ paired=set()
+ for old,device in zip(paths,saved_devices):
+  key=device['key']
+  if key in paired:return False
+  paired.add(key)
+  hits=[]
+  for live in live_paths:
+   if live.source.id!=old.source.id or live.target.id!=old.target.id:continue
+   identity=identify(live)
+   if identity and identity['key']==key and not identity.get('is_hmd'):hits.append(live)
+  if len(hits)!=1:return False
+  live=hits[0]
+  for before,after in ((old.source.adapter,live.source.adapter),(old.target.adapter,live.target.adapter)):
+   a,b=adapter_id(before),adapter_id(after)
+   if a in adapters and adapters[a]!=b:return False
+   adapters[a]=b
+ if len(set(adapters.values()))!=len(adapters):return False
+ entries=[obj for p in paths for obj in (p.source,p.target)]+list(modes)
+ if any(adapter_id(obj.adapter) not in adapters for obj in entries):return False
+ for obj in entries:obj.adapter=Luid(*adapters[adapter_id(obj.adapter)])
+ return True
+
+
+
 def get_plan(mode,desk):
  all_paths,_=query(1); available=devices(all_paths)
  if mode=='PC':
   saved={x['key'] for x in desk['devices']}
   if not saved<=available.keys():raise RuntimeError('Reconnect the saved desk displays before using PC Mode.')
   p,m=restore(desk)
-  if set(devices(p))!=saved:raise RuntimeError('Windows reassigned the dock display paths. Desk layout needs to be recaptured.')
+  if set(devices(p))!=saved and not _rebind_desk_paths(p,m,desk['devices'],query()[0]):
+   raise RuntimeError('Windows reassigned the dock display paths. Desk layout needs to be recaptured.')
   activate(p,m);return p,m,list(saved),None
  if mode=='Handheld':
   found=[x for x in available.values() if is_panel(x)]
@@ -108,11 +138,20 @@ def is_panel(device):return device['tech'] in INTERNAL
 class Preferred(c.Structure):
  _fields_=[('head',Header),('width',U),('height',U),('signal',c.c_uint64*6)]
 
-def preferred(path):
- t=path.target;p=Preferred();p.head=Header(3,c.sizeof(p),t.adapter,t.id)
+def preferred_mode(path):
+ """Return the display driver's preferred signal instead of guessing its highest Hz."""
+ t=path.target
+ p=Preferred()
+ p.head=Header(3,c.sizeof(p),t.adapter,t.id)
  err=u.DisplayConfigGetDeviceInfo(c.byref(p.head))
  if err or not (p.width and p.height):raise OSError(err,'Cannot read preferred display size')
- return p.width,p.height,4,0,0
+ v_sync=Ratio.from_buffer(p.signal,16)
+ xy=(p.height,p.width) if t.rotation in (2,4) else (p.width,p.height)
+ hz=v_sync.num/v_sync.den if v_sync.den and v_sync.num else None
+ return *xy,hz
+
+def preferred(path):
+ return *preferred_mode(path)[:2],4,0,0
 
 def origin(mode):
  return list((I*5).from_buffer(mode.value))[3:5]
@@ -136,7 +175,7 @@ def geometry(live):
 def matches_positions(expected, observed):
  return all(k in observed and observed[k][3:5]==v[3:5] for k,v in expected.items())
 
-def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None,unclone=False):
+def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None,unclone=False,stack=False):
  active,modes=live
  existing=active_by_key(active)
  active_size={}
@@ -189,6 +228,10 @@ def layout(keys,live,*,allow=False,primary=None,reflow_pair=True,reference=None,
     w2,h2,_,x2,y2=sizes[j]
     if x<x2+w2 and x2<x+w_ and y<y2+h2 and y2<y+h_:
      raise RuntimeError('The saved screen positions overlap at the current resolutions. Restore the mode first.')
+ if stack:
+  secondary=next(k for k in keys if k!=primary)
+  sizes[primary][3:5]=[0,0]
+  sizes[secondary][3:5]=list(console_stack_offset(sizes[primary][0],sizes[secondary][0],sizes[secondary][1]))
  paths,new_modes=[],[]
  for key in keys:
   p=Path.from_buffer_copy(bytes(chosen[key]))
@@ -239,7 +282,26 @@ def duplicate_plan(keys,live):
  activate(planned,allow=True)
  return planned,[]
 
-def tv_plan(desk,recall=None,*,key=None,auto_approved=None):
+def console_stack_offset(panel_width,external_width,external_height):
+ return (panel_width-external_width)//2,-external_height
+
+def is_console_stack(live,keys):
+ if len(keys)!=2 or pair_is_duplicated(live[0]):return False
+ g=geometry(live)
+ external,panel=keys
+ return (set(g)==set(keys) and g[panel][3:5]==(0,0) and
+         g[external][3:5]==console_stack_offset(g[panel][0],g[external][0],g[external][1]))
+
+def console_stack_plan(keys,live):
+ return layout(keys,live,allow=True,primary=keys[1],unclone=True,stack=True)
+
+def ensure_console_stack(keys,live):
+ if is_console_stack(live,keys):return
+ activate(*console_stack_plan(keys,live),True,allow=True)
+ if not is_console_stack(query(),keys):
+  raise RuntimeError('Windows did not place the Ally directly below the TV.')
+
+def tv_plan(desk,recall=None,*,key=None,auto_approved=None,ally_primary=False):
  available=devices(query(1)[0])
  candidates=wired_candidates(desk,available)
  if auto_approved is not None:
@@ -252,8 +314,12 @@ def tv_plan(desk,recall=None,*,key=None,auto_approved=None):
  if len(found)!=1:raise RuntimeError('Could not uniquely identify the Ally screen.')
  keys=[tv['key'],found[0]]
  live=query()
+ if ally_primary:
+  p,m=console_stack_plan(keys,live)
+  return p,m,keys,tv
  live_sizes=geometry(live)
- ref=live if not pair_is_duplicated(live[0]) and set(live_sizes)==set(keys) and live_sizes[keys[0]][3:5]==(0,0) else (recall(keys) if recall else None)
+ ref=recall(keys) if recall else None
+ if ref is None and not pair_is_duplicated(live[0]) and set(live_sizes)==set(keys) and live_sizes[keys[0]][3:5]==(0,0):ref=live
  if ref is not None and geometry(ref).get(keys[0],())[-2:]!=(0,0):ref=None
  if ref is not None:
   try:p,m=layout(keys,live,allow=True,primary=tv['key'],reference=ref,unclone=True)
@@ -261,7 +327,7 @@ def tv_plan(desk,recall=None,*,key=None,auto_approved=None):
  if ref is None:p,m=layout(keys,live,allow=True,primary=tv['key'],unclone=True)
  return p,m,keys,tv
 
-def panel_toggle_plan(live,recall=None):
+def panel_toggle_plan(live,recall=None,*,ally_primary=False):
  active=devices(live[0])
  external=[k for k,v in active.items() if not is_panel(v)]
  if not external:raise RuntimeError('Keep the Ally screen on in Handheld Mode. Connect an external display first.')
@@ -283,6 +349,9 @@ def panel_toggle_plan(live,recall=None):
  panels=[k for k,v in devices(query(1)[0]).items() if is_panel(v)]
  if len(panels)!=1:raise RuntimeError('Could not uniquely identify the Ally screen.')
  keys=external+panels
+ if ally_primary and len(keys)==2:
+  p,m=console_stack_plan(keys,live)
+  return p,m,keys,True
  ref=recall(keys) if recall else None
  p,m=layout(keys,live,allow=True,reference=ref)
  return p,m,keys,True
@@ -317,13 +386,32 @@ def menu_left_anchor():
  u.EnumDisplayMonitors(None,None,find,0)
  return next(iter(panel_coords or primary_coords),None)
 
-def loading_screen_bounds():
- u.MonitorFromPoint.argtypes=(w.POINT,U);u.MonitorFromPoint.restype=w.HANDLE
+def loading_screen_bounds(*,external=False):
  u.GetMonitorInfoW.argtypes=(w.HANDLE,c.POINTER(MonitorInfo))
- info=MonitorInfo();info.size=c.sizeof(info)
- mon=u.MonitorFromPoint(w.POINT(0,0),1)
- if not mon or not u.GetMonitorInfoW(mon,c.byref(info)):return None
- return (info.rect.left,info.rect.top,info.rect.right,info.rect.bottom)
+ if not external:
+  u.MonitorFromPoint.argtypes=(w.POINT,U);u.MonitorFromPoint.restype=w.HANDLE
+  mon=u.MonitorFromPoint(w.POINT(0,0),1)
+  info=MonitorInfo();info.size=c.sizeof(info)
+  if not mon or not u.GetMonitorInfoW(mon,c.byref(info)):return None
+  return (info.rect.left,info.rect.top,info.rect.right,info.rect.bottom)
+ try:
+  targets=timing_targets('Console')
+  if len(targets)!=1:return None
+  name=targets[0][1].casefold()
+ except (OSError,RuntimeError):return None
+ # Match the GDI display name, not a CCD pixel coordinate. On mixed-DPI
+ # setups the caller's coordinate space can otherwise select the Ally.
+ cb=c.WINFUNCTYPE(w.BOOL,w.HANDLE,w.HDC,c.POINTER(w.RECT),w.LPARAM)
+ u.EnumDisplayMonitors.argtypes=(w.HDC,c.POINTER(w.RECT),cb,w.LPARAM)
+ result=[]
+ @cb
+ def find(mon,dc,rect,param):
+  info=MonitorInfo();info.size=c.sizeof(info)
+  if u.GetMonitorInfoW(mon,c.byref(info)) and info.device.casefold()==name:
+   result.append((info.rect.left,info.rect.top,info.rect.right,info.rect.bottom))
+  return True
+ u.EnumDisplayMonitors(None,None,find,0)
+ return result[0] if len(result)==1 else None
 
 def menu_client_height(hwnd):
  u.MonitorFromWindow.argtypes=(w.HWND,U);u.MonitorFromWindow.restype=w.HANDLE
@@ -387,11 +475,10 @@ def timing_targets(mode,live=None):
   if mirrored:keys=[mirrored[0]]
   elif mode=='TV':keys=sorted(active,key=lambda key:(is_panel(identify(active[key])),identify(active[key])['name'].casefold(),key))
   else:
-   keys=[key for key,p in active.items() if not is_panel(identify(p)) and
-         p.source.index<len(modes) and modes[p.source.index].kind==1 and origin(modes[p.source.index])==[0,0]]
+   keys=[key for key,p in active.items() if not is_panel(identify(p)) and not identify(p).get('is_hmd')]
    if len(keys)!=1:return []
  elif mode=='Handheld':keys=[key for key,p in active.items() if is_panel(identify(p))]
- elif mode=='PC':keys=sorted(active,key=lambda key: (not is_panel(identify(active[key])),identify(active[key])['name'].casefold(),key))
+ elif mode in (None,'PC'):keys=sorted(active,key=lambda key: (not is_panel(identify(active[key])),identify(active[key])['name'].casefold(),key))
  else:return []
  result=[];seen=set()
  for key in keys:
@@ -423,3 +510,86 @@ def resolution_choices(device):
   options[mode.timing()]=mode
  xy=current.timing()[:2]
  return current,[options[t] for t in sorted(options,key=lambda t:(t[:2]!=xy,-t[0]*t[1],-t[2],t[0],t[1]))]
+
+def monitor_profile_id(device, peers):
+ """Identify a monitor across ports only when it exposes an unambiguous EDID serial."""
+ import winreg
+ def serial(dev):
+  key=dev['key'].split('#')
+  if len(key)!=4 or not key[0].endswith(r'\display'):return None
+  try:
+   with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'SYSTEM\CurrentControlSet\Enum\DISPLAY'+'\\'+key[1]+'\\'+key[2]+r'\Device Parameters') as reg:
+    edid,_=winreg.QueryValueEx(reg,'EDID')
+  except OSError:return None
+  if not isinstance(edid,bytes) or len(edid)<128 or edid[:8]!=bytes.fromhex('00ffffffffffff00') or sum(edid[:128])%256:return None
+  for offset in (54,72,90,108):
+   desc=edid[offset:offset+18]
+   if desc[:5]!=b'\x00\x00\x00\xff\x00':continue
+   val=desc[5:].split(b'\n',1)[0].strip(b'\x00 ')
+   if len(val)>=3 and all(32<=x<127 for x in val) and len(set(val))>1:
+    return edid[8:12].hex()+':text:'+val.hex()
+  val=int.from_bytes(edid[12:16],'little')
+  if val not in (0,1,0xffffffff):return edid[8:12].hex()+':number:'+str(val)
+ id_=serial(device)
+ if id_ and sum(serial(other)==id_ for other in peers.values())==1:return 'edid:'+id_
+ return 'path:'+device['key']
+
+def pick_projection_timing(choice,options,current,recommended):
+ """Prefer the saved tuple; otherwise match the preferred signal, not max Hz."""
+ options=set(options)|{current}
+ if choice is not None and choice in options:return choice
+ if not recommended:return current
+ x,y,hz=recommended
+ at_size=[t for t in options if t[:2]==(x,y)]
+ if not at_size:return current
+ if hz is None:
+  return current if current[:2]==(x,y) else min(at_size,key=lambda t:(abs(t[2]-current[2]),t[2]))
+ close=[t for t in at_size if abs(hz-t[2])<=1.01]
+ if not close:
+  return current if current[:2]==(x,y) else min(at_size,key=lambda t:(abs(t[2]-hz),t[2]))
+ return min(close,key=lambda t:(abs(t[2]-hz),t!=current,t[2]))
+
+def projection_timing_option(key,name,choice=None,live=None):
+ path=active_by_key((live or query())[0]).get(key)
+ current=enum_mode(name,0xffffffff)
+ if path is None or current is None:return None
+ try:rec=preferred_mode(path)
+ except OSError:rec=None
+ modes={current.timing():current}
+ if choice==current.timing() or (not choice and (not rec or (current.timing()[:2]==rec[:2] and (rec[2] is None or abs(current.timing()[2]-rec[2])<.02)))):
+  return current
+ for i in range(4096):
+  mode=enum_mode(name,i)
+  if mode is None:break
+  t=mode.timing()
+  if (t==choice or (rec and t[:2]==rec[:2])) and 23<=t[2]<=480 and mode.get(168)==current.get(168) and not mode.get(180)&2:
+   modes.setdefault(t,mode)
+ selected=pick_projection_timing(choice,modes,current.timing(),rec)
+ return modes[selected]
+
+def apply_projection_timing(key,saved,live):
+ # Call after Extend activates. Re-resolve the Windows source and verify it
+ # again after setting a timing; source names can change when a dock reconnects.
+ layout_before=timing_topology(live)
+ target=next((t for t in timing_targets('TV',live) if t[0]==key and len(t[3])==1),None)
+ if not target:return
+ for wanted in dict.fromkeys((saved,None)):
+  choice=projection_timing_option(key,target[1],wanted,live)
+  if choice is None:return
+  current=enum_mode(target[1],0xffffffff)
+  if current and current.timing()==choice.timing():return
+  snapshot=pack(*live)
+  try:change_mode(target[1],choice,True)
+  except OSError:continue
+  try:
+   change_mode(target[1],choice)
+   after=query()
+   observed=next((t for t in timing_targets('TV',after) if t[0]==key and len(t[3])==1),None)
+   actual=enum_mode(observed[1],0xffffffff) if observed else None
+   if timing_topology(after)==layout_before and actual and actual.timing()==choice.timing():return
+  except (OSError,RuntimeError):pass
+  # A failed attempt must leave the known-good Extend layout intact.
+  activate(*restore(snapshot),True)
+  live=query()
+  target=next((t for t in timing_targets('TV',live) if t[0]==key and len(t[3])==1),None)
+  if not target:raise RuntimeError('The monitor disconnected while applying its display settings.')

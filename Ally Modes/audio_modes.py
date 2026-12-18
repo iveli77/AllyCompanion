@@ -1,5 +1,5 @@
 
-import ctypes as c, uuid, winreg, re
+import ctypes as c, uuid, winreg, re, time
 from ctypes import wintypes as w
 ole=c.WinDLL('ole32')
 p=c.c_void_p; ui=c.c_uint32; i=c.c_int32
@@ -87,3 +87,66 @@ def display_audio(active,excluded_ids,monitor):
   if norm(prefix)==wanted or norm(name)==wanted:matches.append(key)
  return matches[0] if len(matches)==1 else None
 
+
+
+def endpoint_volume(endpoint, level=None):
+ # Use the endpoint directly so the speakers are never raised by mistake.
+ test(ole.CoInitializeEx(None,2)); en=obj=volume=None
+ try:
+  en=create('bcde0395-e52f-467c-8e3d-c4579291692e','a95664d2-9614-4f35-a746-de8db63617e6')
+  obj=p();test(v(en,5,i,w.LPCWSTR,c.POINTER(p))(en,endpoint,c.byref(obj)))
+  volume=p();iid=guid('5cdf2c82-841e-4546-9722-0cf74078229a')
+  test(v(obj,3,i,c.POINTER(Guid),ui,p,c.POINTER(p))(obj,c.byref(iid),23,None,c.byref(volume)))
+  if level is not None:test(v(volume,7,i,c.c_float,p)(volume,level,None))
+  current=c.c_float()
+  test(v(volume,9,i,c.POINTER(c.c_float))(volume,c.byref(current)))
+  return current.value
+ finally:
+  for ref in (volume,obj,en):
+   if ref:release(ref)
+  ole.CoUninitialize()
+
+
+def find_oculus_output(active):
+ matches=[key for key,name in active.items()
+          if re.search(r'\bOculus Virtual Audio Device\b',name,re.I)]
+ return matches[0] if len(matches)==1 else None
+
+
+class OculusVRAudio:
+ def __init__(self):
+  _,self.before=inspect()
+  self.endpoint=None
+  self.volume=None
+
+ def apply(self):
+  endpoint=None
+  for attempt in range(11):
+   active,_=inspect()
+   endpoint=find_oculus_output(active)
+   if endpoint:break
+   if attempt<10:time.sleep(.5)
+  if not endpoint:raise RuntimeError('Oculus Virtual Audio Device is unavailable; audio was not changed.')
+  self.volume=endpoint_volume(endpoint)
+  self.endpoint=endpoint
+  try:
+   if abs(endpoint_volume(endpoint,1.0)-1.0)>.001:
+    raise RuntimeError('Windows did not confirm the Oculus volume.')
+   set_roles([endpoint]*3)
+  except Exception:
+   self.restore()
+   raise
+
+ def restore(self):
+  endpoint=self.endpoint
+  if not endpoint:return
+  self.endpoint=None
+  active,current=inspect()
+  # Leave alone roles the user or runtime has already moved somewhere else.
+  roles=[old if now==endpoint and old in active and old!=now else None
+         for old,now in zip(self.before,current)]
+  try:
+   if any(roles):set_roles(roles)
+  finally:
+   if endpoint in active and self.volume<.999 and endpoint_volume(endpoint)>=.999:
+    endpoint_volume(endpoint,self.volume)
